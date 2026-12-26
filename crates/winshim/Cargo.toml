@@ -1,0 +1,25 @@
+[package]
+name = "winshim"
+version = "0.1.0"
+description = "macOS bring-up: std::os::windows look-alikes and the Win32 functions windows-sys declares, on POSIX/Mach (the macOS notes)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# The Win32 structures' layouts (CONTEXT, EXCEPTION_RECORD, MEMORY_BASIC_INFORMATION, ...).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Devices_Display",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

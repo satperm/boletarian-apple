@@ -1,0 +1,93 @@
+[package]
+name = "dsport"
+# Fixed, not the workspace's: cargo derives the hash in every symbol of this crate from its
+# version, and a PGO profile names the functions by those symbols. With the release version
+# here each release needed the profile trained again (~40 minutes); the release version reaches
+# the program through `REGALIANT_VERSION` (build.rs) instead. Never change it with a release.
+version = "0.1.7"
+description = "Regaliant's runtime: Demon's Souls (PS5, PPSA01341) on Windows x86-64, PS5 HLE + native CPU execution (shipped as regaliant.exe)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "dsport"
+path = "src/main.rs"
+
+[dependencies]
+winshim = { path = "../winshim" }
+sce-elf = { path = "../sce-elf" }
+dsconfig = { path = "../dsconfig" }
+rdna = { path = "../rdna" }
+# The native renderer's parts (the native line, docs/NATIVE.md): its in-game side is src/native_rt.
+native = { path = "../native", default-features = false }
+rspirv = "0.13"
+parking_lot = "0.12"
+# (Small inline lists: the walk's per-command written ranges, without a heap allocation each.)
+smallvec = "1"
+ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
+miniz_oxide = "0.8"
+serde_json = "1"
+mimalloc = { version = "0.1", default-features = false }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info", "fast_fmt", "code_asm"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_SystemInformation",
+    "Win32_System_Performance",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Environment",
+    "Win32_System_Time",
+    "Win32_System_WindowsProgramming",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_UI_Input",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_Devices_Display",
+    "Win32_System_Power",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_System_IO",
+] }
+
+# COM (WASAPI audio, known folders): Windows only. windows-sys stays for every target during the
+# macOS bring-up (types and constants; its functions are replaced behind cfg, the macOS notes).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The window (Cocoa on the main thread) and the native renderer's Vulkan subset on Metal 4.
+[target.'cfg(target_os = "macos")'.dependencies]
+macwin = { path = "../macwin" }
+
+[build-dependencies]
+cc = "1"

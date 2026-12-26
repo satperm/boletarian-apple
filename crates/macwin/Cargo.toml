@@ -1,0 +1,12 @@
+[package]
+name = "macwin"
+version = "0.1.0"
+description = "The game's window on macOS (the macOS notes): Cocoa on the process's main thread, a CAMetalLayer to present to, its input as Win32 window messages"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"

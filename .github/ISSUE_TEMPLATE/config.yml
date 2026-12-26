@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: The Windows port (Regaliant)
+    url: https://github.com/SulphurS16/Regaliant
+    about: For Windows PCs. Please don't take problems of the Mac port there.

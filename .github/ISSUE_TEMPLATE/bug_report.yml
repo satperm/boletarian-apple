@@ -1,0 +1,47 @@
+name: Bug report
+description: Something doesn't work or looks wrong.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect? Where in the game was it?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can it be made to happen again? Leave it empty if you don't know.
+      placeholder: |
+        1.
+        2.
+        3.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: In the menu Boletarian Apple, About Boletarian Apple.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: mac
+    attributes:
+      label: Your Mac
+      value: |
+        Model and chip:
+        Memory:
+        macOS version:
+        Controller:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The easiest way is Report a Problem in the launcher: it fills an issue in and makes a zip of the logs. Or click Logs there and drag the newest session's log here.
+  - type: markdown
+    attributes:
+      value: Please don't share game files, keys, decrypted files or download links.

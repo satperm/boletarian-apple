@@ -1,0 +1,15 @@
+[package]
+name = "msl"
+version = "0.1.0"
+description = "The native renderer's programs for Metal: SPIR-V from rdna::translate::native to MSL through SPIRV-Cross with the port's binding model (docs/macos/METAL.md)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "msl-check"

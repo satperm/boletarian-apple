@@ -1,0 +1,88 @@
+# Builds "Boletarian Apple.app" on Apple silicon. A pushed v* tag puts the zip on that tag's GitHub release (made as a
+# pre-release when there is none); a run by hand keeps it as the run's artifact. Nothing of the game is here: the app builds
+# the game's code on the player's Mac.
+name: Mac app
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version; sw_vers
+          rustup toolchain install stable-aarch64-apple-darwin --profile minimal --no-self-update
+
+      - uses: actions/cache@v4
+        with:
+          path: deps
+          key: deps-${{ hashFiles('scripts/macos/fetch_deps.sh') }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            .cargo-home
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Dependencies
+        run: scripts/macos/fetch_deps.sh
+
+      - name: The launcher and its tests
+        run: |
+          scripts/macos/build_launcher.sh --test
+          scripts/macos/build_launcher.sh
+
+      - name: The game's runtime
+        run: scripts/macos/cargo.sh build --locked --release --target "$TARGET" -p dsport --bin dsport
+
+      - name: The kit for the native code
+        run: lifter/make_kit.sh dist/kit deps/llvm deps/zydis
+
+      - name: Package
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          [ "$GITHUB_REF_TYPE" = tag ] || version=dev-$(git rev-parse --short HEAD)
+          scripts/macos/package_app.sh "$version"
+          echo "ZIP=dist/Boletarian-Apple-$version.zip" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Boletarian-Apple
+          path: ${{ env.ZIP }}
+          compression-level: 0
+
+      - name: Put it on the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { awk -v v="$VERSION" '/^## /{ on = index($0, v) > 0; next } on' CHANGELOG.md
+            cat <<'NOTES'
+
+          ## Install
+
+          You need your own copy of the game ([requirements](https://github.com/satperm/boletarian-apple#requirements)). The app contains no part of it.
+
+          The app is not notarised, so macOS blocks it after the download. Move it to Applications, then run this once in Terminal:
+
+              xattr -dr com.apple.quarantine "/Applications/Boletarian Apple.app"
+
+          NOTES
+            echo "SHA-256 of the zip: \`$(shasum -a 256 "$ZIP" | cut -d' ' -f1)\`"; } > notes.md
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --prerelease --title "Boletarian Apple $VERSION" --notes-file notes.md
+          gh release upload "$GITHUB_REF_NAME" "$ZIP" --clobber

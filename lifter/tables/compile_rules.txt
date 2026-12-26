@@ -1,0 +1,43 @@
+# The lifted files that are not compiled as the rest: <file> <lift> <flags>.
+# The rest: lift "order" (x86's order of loads and stores kept: LIFT_TSO=1), -O2 -ffp-contract=off.
+# Lift "plain" takes the title's own locks and atomics for the order alone. The hottest files:
+# (0x1dbc550-0x1e43d30: the sound mixer)
+shard_086 plain -O3 -ffp-contract=fast
+shard_084 plain -O2 -ffp-contract=off
+shard_085 plain -O2 -ffp-contract=off
+shard_079 plain -O2 -ffp-contract=off
+shard_088 plain -O2 -ffp-contract=off
+shard_029 plain -O2 -ffp-contract=off
+shard_030 plain -O2 -ffp-contract=off
+shard_069 plain -O2 -ffp-contract=off
+shard_075 plain -O2 -ffp-contract=off
+shard_076 plain -O2 -ffp-contract=off
+# Havok Cloth: plain float work, products and sums fused.
+big_1b6d160 plain -O2 -ffp-contract=fast
+big_1b77380 plain -O2 -ffp-contract=fast
+big_1b7fbe0 plain -O2 -ffp-contract=fast
+big_1b89020 plain -O2 -ffp-contract=fast
+big_1b94e60 plain -O2 -ffp-contract=fast
+big_1bb5c0 plain -O2 -ffp-contract=fast
+big_1bbfad0 plain -O2 -ffp-contract=fast
+big_1bc8680 plain -O2 -ffp-contract=fast
+big_1bd0200 plain -O2 -ffp-contract=fast
+big_1bdba10 plain -O2 -ffp-contract=fast
+big_1beb9a0 plain -O2 -ffp-contract=fast
+big_1c11500 plain -O2 -ffp-contract=fast
+big_1c17080 plain -O2 -ffp-contract=fast
+big_1c1d540 plain -O2 -ffp-contract=fast
+big_1c22700 plain -O2 -ffp-contract=fast
+big_1c28790 plain -O2 -ffp-contract=fast
+big_1c2d950 plain -O2 -ffp-contract=fast
+big_1c339e0 plain -O2 -ffp-contract=fast
+big_1c38d10 plain -O2 -ffp-contract=fast
+big_1c3f030 plain -O2 -ffp-contract=fast
+big_1c44f30 plain -O2 -ffp-contract=fast
+big_1c4a7a0 plain -O2 -ffp-contract=fast
+big_1c50890 plain -O2 -ffp-contract=fast
+big_1c56750 plain -O2 -ffp-contract=fast
+big_1c5c1c0 plain -O2 -ffp-contract=fast
+big_1c61b00 plain -O2 -ffp-contract=fast
+big_1c66e30 plain -O2 -ffp-contract=fast
+shard_082 plain -O2 -ffp-contract=fast

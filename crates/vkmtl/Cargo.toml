@@ -1,0 +1,14 @@
+[package]
+name = "vkmtl"
+version = "0.1.0"
+description = "The Vulkan calls of the native renderer implemented on Metal 4 (docs/macos/METAL.md, F2c): ash's entry points with no loader"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "debug"] }
+msl = { path = "../msl" }
+
+[build-dependencies]
+cc = "1"

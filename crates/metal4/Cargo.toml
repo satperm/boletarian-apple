@@ -1,0 +1,15 @@
+[package]
+name = "metal4"
+version = "0.1.0"
+description = "The native renderer's Metal 4 back end (docs/macos/METAL.md, F2c): device, queue, residency and the guest-memory mirror"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "metal4-check"

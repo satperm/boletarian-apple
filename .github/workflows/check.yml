@@ -1,0 +1,50 @@
+# Every pull request and push to main: the launcher's tests, the runtime's build and the tests that need neither the game nor
+# a graphics chip.
+name: Check
+
+on:
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          rustup toolchain install stable-aarch64-apple-darwin --profile minimal --no-self-update
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            .cargo-home
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+      - name: The launcher
+        run: |
+          scripts/macos/build_launcher.sh --test
+          scripts/macos/build_launcher.sh
+      - name: The lifter
+        run: |
+          mkdir -p "$RUNNER_TEMP/z" && curl -fsSL https://github.com/zyantific/zydis/releases/download/v4.1.0/zydis-amalgamated.tar.gz | tar -xz -C "$RUNNER_TEMP/z" --strip-components 1
+          for f in liftall switches; do clang -O1 -w -I"$RUNNER_TEMP/z" lifter/src/$f.c "$RUNNER_TEMP/z/Zydis.c" -o "$RUNNER_TEMP/$f"; done
+          clang -O1 -Wall lifter/src/kit.c -o "$RUNNER_TEMP/kit"
+          bash -n lifter/make_kit.sh lifter/build_from_game.sh
+      - name: The runtime
+        run: |
+          scripts/macos/cargo.sh build --locked --target aarch64-apple-darwin -p dsport --bin dsport
+          scripts/macos/cargo.sh test --locked --target aarch64-apple-darwin -p dsconfig
+          scripts/macos/cargo.sh test --locked --target aarch64-apple-darwin -p dsport playerbench

@@ -1,0 +1,14 @@
+# What is changed in the lifted C (src/kit.c, fix). Addresses are the main program's of version 01.007.000, from its base.
+# memcpy and memset of the title's libc: the Mac's own (rt/native_libc.c)
+rename 3803c00
+rename 3810710
+# the scene tree's search by name, 110 ms in one go at a boss: the same walk without a strlen at every node
+rename c5bd40
+# the title's think lists: whether a think is in its list is read before the lock and not again under it, so two threads that take
+# one think off unlink it twice, the second time with old neighbours (a jump to 0 at a level load). Read again under the lock.
+skip Lb129e0 0 Lb12b05 & 1u)
+skip Lb12cb0 1 Lb12cc9 & 1u) == 0
+skip Lb12e40 2 Lb12e6b & 1u) == 0
+skip Lb12ee0 3 Lb12f23 & 0x20u)
+skip Lb13006 4 Lb1301f & 0x20u) == 0
+skip Lb13090 5 Lb130aa & 1u) == 0
