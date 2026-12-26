@@ -2,6 +2,7 @@
 // a present copies the image into the layer's next drawable on the queue and presents it (one
 // copy of the picture, so the images stay the same objects the renderer recorded with).
 #import "vkm.h"
+#import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 // (vulkan_win32.h's Windows types, as handles.)
 typedef void *HINSTANCE, *HWND, *HANDLE, *HMONITOR;
@@ -302,6 +303,54 @@ static void between_present(id<CAMetalDrawable> made, id<CAMetalDrawable> own, d
     [own presentAtTime:next + mean * 0.5];
 }
 
+// `VKM_EVEN=0|1`: at the title's cap a frame is shown at a refresh of its own, two of a 120 Hz screen's after the last one's, not
+// at the first one after the GPU is done with it: near a refresh's edge one frame stood for three of them and the next for
+// one. The refreshes' times come from the display (`presentedTime`). Below the cap: at once, as ever.
+static double seen_at; // when the last picture came on the screen (`bm`)
+static double due_at; // when the last one was to (`bm`)
+static unsigned slow_n, off_n; // frames the GPU ended after their time; shown at another refresh than theirs (`bm`)
+static BOOL even_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VKM_EVEN"); on = !(v && !strcmp(v, "0")); }
+    return on;
+}
+static void even_present(id<CAMetalDrawable> dr, double at) {
+    static double last, mean = 1.0 / 60, next, waits, R = 1.0 / 120;
+    static unsigned n, timed, moved;
+    double gap = at - last;
+    last = at;
+    if (gap > 0.004 && gap < 0.1) mean += (gap - mean) * 0.03;
+    pthread_mutex_lock(&bm);
+    double ready = at + late + 0.0005, seen = seen_at;
+    pthread_mutex_unlock(&bm);
+    if (n % 600 == 0) {
+        NSInteger hz = NSScreen.mainScreen.maximumFramesPerSecond;
+        if (hz >= 30 && hz <= 500) R = 1.0 / hz;
+    }
+    double step = MAX(1, round(mean / R)) * R;
+    BOOL steady = mean < 0.0171 && seen > 0 && at - seen < 0.2 && fabs(step - mean) < 0.001;
+    next += step;
+    next = seen + round((next - seen) / R) * R; // (on the display's own refreshes)
+    if (next < ready || next > ready + 1.5 * R) next = seen + ceil((ready - seen) / R) * R, moved++;
+    if (steady) {
+        double due = next, r = R;
+        timed++, waits += next - ready;
+        [dr addPresentedHandler:^(id<MTLDrawable> shown) {
+            pthread_mutex_lock(&bm);
+            off_n += fabs(shown.presentedTime - due) > 0.5 * r;
+            pthread_mutex_unlock(&bm);
+        }];
+        [dr presentAtTime:next - 0.4 * R];
+    } else [dr present];
+    pthread_mutex_lock(&bm);
+    due_at = steady ? next : 0;
+    pthread_mutex_unlock(&bm);
+    if (++n % 600 == 0) {
+        vkm_log("vkmtl: even: %u of 600 frames at a refresh of their own (%.0f Hz), %u of them moved to another, %.1f ms after the GPU's usual end, that %.1f ms after the commit; %u ended later than that, %u shown at another", timed, 1 / R, moved, timed ? waits / timed * 1e3 : 0, (ready - at) * 1e3, slow_n, off_n);
+        timed = moved = 0, waits = 0, slow_n = off_n = 0;
+    }
+}
+
 // The same two shown by a thread of their own (`VKM_FG_THREAD=0`: from the present, as before 2026-12-25). A layer has three
 // drawables at most; a present that takes two at once waits for the last one's second to be shown, so the title drew 31
 // frames a second where it can draw 52. Here a present copies its picture (and the made one) aside and goes on; the thread
@@ -553,7 +602,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_QueuePresentKHR(VkQueue qh, const VkPresentIn
             if (dr0) [q waitForDrawable:dr0];
             if (dr) [q waitForDrawable:dr];
             id<MTL4CommandBuffer> list[1] = {cb};
-            if (dr0 || slot >= 0) {
+            if (dr0 || slot >= 0 || even_on()) {
                 double from = CACurrentMediaTime();
                 MTL4CommitOptions *co = [MTL4CommitOptions new];
                 [co addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
@@ -562,6 +611,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_QueuePresentKHR(VkQueue qh, const VkPresentIn
                     if (l <= 0 || l > 0.1) return;
                     pthread_mutex_lock(&bm);
                     late += (l - late) * (l > late ? 0.3 : 0.02);
+                    slow_n += due_at > 0 && fb.GPUEndTime > due_at && fb.GPUEndTime < due_at + 0.05;
                     pthread_mutex_unlock(&bm);
                 }];
                 [q commit:list count:1 options:co];
@@ -573,8 +623,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_QueuePresentKHR(VkQueue qh, const VkPresentIn
                 show_put(slot, two, at);
             } else {
                 [q signalDrawable:dr];
-                [dr addPresentedHandler:^(id<MTLDrawable> shown) { note_shown(shown.presentedTime); }];
+                [dr addPresentedHandler:^(id<MTLDrawable> shown) {
+                    double seen = shown.presentedTime;
+                    note_shown(seen);
+                    pthread_mutex_lock(&bm);
+                    if (seen > seen_at) seen_at = seen;
+                    pthread_mutex_unlock(&bm);
+                }];
                 if (dr0) between_present(dr0, dr, at);
+                else if (even_on()) even_present(dr, at);
                 else [dr present];
             }
             [q signalEvent:sc.done value:v];

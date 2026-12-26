@@ -2,6 +2,11 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.3
+
+- At 60 FPS each frame stands for the same number of the screen's refreshes: 580-596 of 600 at the places that hold 60, where it was
+  420-590. Up to 12 ms more from the controller to the screen, about 5 on average.
+
 ## 0.1.2
 
 - Macs with 24 GB: the game could close after 40 minutes or so, when macOS had no memory left for the graphics chip. The
