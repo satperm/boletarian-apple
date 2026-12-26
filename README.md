@@ -11,7 +11,7 @@ The game's own code, recompiled to arm64 on your Mac and drawn with Metal 4.</p>
 <a href="https://github.com/satperm/boletarian-apple/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/satperm/boletarian-apple?style=flat&color=2ea44f"></a>
 <br>
 <a href="#performance"><img alt="58.5 FPS on an M3 Max at native 1080p" src="https://img.shields.io/badge/M3%20Max%20native%201080p-58.5%20FPS-2ea44f"></a>
-<a href="#performance"><img alt="54.7 FPS on an M5 Pro at native 1080p" src="https://img.shields.io/badge/M5%20Pro%20native%201080p-54.7%20FPS-2ea44f"></a>
+<a href="#performance"><img alt="59.8 FPS on an M5 Pro at native 1080p" src="https://img.shields.io/badge/M5%20Pro%20native%201080p-59.8%20FPS-2ea44f"></a>
 <img alt="macOS 27 or later" src="https://img.shields.io/badge/macOS-27%2B-000000?logo=apple">
 <img alt="Apple Silicon, arm64" src="https://img.shields.io/badge/Apple%20Silicon-native%20arm64-000000?logo=apple">
 <img alt="Metal 4" src="https://img.shields.io/badge/Metal-4-8a8a8a">
@@ -109,28 +109,28 @@ available once the native game has been built. **Share on GitHub…** opens an i
 Macs are welcome.
 
 **58.5 FPS on average over every level: native 1080p, no upscaler, no generated frames.** M3 Max (30 GPU cores, 36 GB), High Power
-mode, macOS 27.3.1, the launcher's own benchmark of 26 December 2026. **An M5 Pro** (20 GPU cores, 24 GB) comes to **54.7**
-with 0.1.1, the M3 Max's numbers are from 0.1.3 (three runs of 0.1.2 and 0.1.3: 58.0 to 58.5).
+mode, macOS 27.3.1, the launcher's own benchmark of 26 December 2026. **An M5 Pro** (20 GPU cores, 24 GB) comes to **59.8**
+with 0.1.4 (54.7 with 0.1.1), the cap being 60. The M3 Max's numbers are from 0.1.3; five runs of 0.1.2 to 0.1.4 gave 57.8 to 58.5.
 
 | Level | M3 Max | FPS | 1% low | M5 Pro, FPS | 1% low |
 |---|---|---:|---:|---:|---:|
-| The Nexus | `████████████████████` | **59.1** | 54 | **49.1** | 41 |
-| Boletaria 1-1 | `██████████████████░░` | **53.7** | 51 | **59.1** | 44 |
-| Boletaria 1-2 | `████████████████████` | **59.9** | 55 | **54.2** | 41 |
-| Boletaria 1-3 | `███████████████████░` | **56.0** | 51 | **57.8** | 36 |
-| Boletaria 1-4 | `██████████████████░░` | **54.2** | 51 | **56.4** | 40 |
-| Stonefang 2-1 | `████████████████████` | **60.0** | 51 | **54.7** | 41 |
-| Stonefang 2-2 | `████████████████████` | **59.9** | 53 | **55.8** | 41 |
-| Stonefang 2-3 | `████████████████████` | **59.9** | 53 | **54.4** | 41 |
-| Latria 3-1 | `██████████████████░░` | **54.2** | 48 | **50.8** | 27 |
-| Latria 3-2 | `████████████████████` | **59.9** | 51 | **53.7** | 42 |
-| Latria 3-3 | `████████████████████` | **60.0** | 51 | **54.1** | 41 |
-| Shrine of Storms 4-1 | `████████████████████` | **59.2** | 52 | **58.9** | 40 |
-| Shrine of Storms 4-2 | `████████████████████` | **60.0** | 52 | **54.0** | 41 |
-| Shrine of Storms 4-3 | `████████████████████` | **59.9** | 52 | **54.3** | 42 |
-| Valley of Defilement 5-1 | `████████████████████` | **59.9** | 59 | **54.6** | 34 |
-| Valley of Defilement 5-2 | `████████████████████` | **59.9** | 53 | **55.1** | 42 |
-| Valley of Defilement 5-3 | `████████████████████` | **59.9** | 58 | **55.2** | 42 |
+| The Nexus | `████████████████████` | **59.1** | 54 | **59.9** | 54 |
+| Boletaria 1-1 | `██████████████████░░` | **53.7** | 51 | **59.9** | 55 |
+| Boletaria 1-2 | `████████████████████` | **59.9** | 55 | **59.9** | 51 |
+| Boletaria 1-3 | `███████████████████░` | **56.0** | 51 | **59.9** | 52 |
+| Boletaria 1-4 | `██████████████████░░` | **54.2** | 51 | **60.0** | 55 |
+| Stonefang 2-1 | `████████████████████` | **60.0** | 51 | **59.9** | 55 |
+| Stonefang 2-2 | `████████████████████` | **59.9** | 53 | **60.0** | 54 |
+| Stonefang 2-3 | `████████████████████` | **59.9** | 53 | **60.0** | 54 |
+| Latria 3-1 | `██████████████████░░` | **54.2** | 48 | **58.2** | 48 |
+| Latria 3-2 | `████████████████████` | **59.9** | 51 | **60.0** | 51 |
+| Latria 3-3 | `████████████████████` | **60.0** | 51 | **59.9** | 58 |
+| Shrine of Storms 4-1 | `████████████████████` | **59.2** | 52 | **59.9** | 53 |
+| Shrine of Storms 4-2 | `████████████████████` | **60.0** | 52 | **59.9** | 51 |
+| Shrine of Storms 4-3 | `████████████████████` | **59.9** | 52 | **59.9** | 51 |
+| Valley of Defilement 5-1 | `████████████████████` | **59.9** | 59 | **59.9** | 51 |
+| Valley of Defilement 5-2 | `████████████████████` | **59.9** | 53 | **59.9** | 51 |
+| Valley of Defilement 5-3 | `████████████████████` | **59.9** | 58 | **60.0** | 51 |
 
 No frame of the M3 Max's run took longer than 33 ms, and the game used 20.2 GB of memory at most. The hero stands still at each level's start; in play the
 first arena before the castle gives about 52 FPS and the heaviest bosses' arenas 47-52. With frame interpolation: about 47 frames drawn, 94 shown. A Mac that is hot
