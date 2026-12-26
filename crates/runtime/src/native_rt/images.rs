@@ -948,7 +948,7 @@ pub static WATCH_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static USERS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A block-compressed format (BC1-BC7): images of it cannot be cleared.
-fn block_format(f: vk::Format) -> bool {
+pub(super) fn block_format(f: vk::Format) -> bool {
     (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&f.as_raw())
 }
 

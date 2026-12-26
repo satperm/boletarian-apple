@@ -506,6 +506,65 @@ fn hash(a: u64, n: usize) -> u64 {
     if v == NONE || v == UNMAPPED || v == ZEROED { v ^ 1 } else { v }
 }
 
+/// Where nothing tells the title's own writes (macOS has no write watch), a texture's memory is
+/// read whole again and again to find them: 5 GB a second in 1-1, which on a 24 GB Mac meant up to half as
+/// many packed pages unpacked, and others packed for them (2026-12-26). The title writes a
+/// block-compressed texture as a whole, never a piece of it, so one that did not change in
+/// `CALM_AFTER` whole reads is looked at in a few points a part (`sample`) at the old pace, a point
+/// that differs making its part read whole, and read whole itself ever more rarely (up to every
+/// `CALM_MAX` checks). `DS_NATIVE_TEX_CALM=0`: whole at every eighth check, as before; `audit`
+/// (diagnosis): so too, counting and logging the changes the points alone would have missed.
+const CALM_AFTER: u32 = 8;
+const CALM_MAX: u64 = 256;
+/// A texture of another format could be written in pieces (letters, icons): only one whose first
+/// level takes this much is calm, and for a shorter time. None of these was seen written so
+/// (7 levels, the menus, 2026-12-26).
+/// Depth never is: 1-1's 80 stored shadow maps change in places the points do not show.
+const CALM_PLAIN: u64 = 4 << 20;
+const CALM_MAX_PLAIN: u64 = 64;
+
+fn calm_mode() -> u8 {
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_NATIVE_TEX_CALM").ok().as_deref() {
+        Some("0") => 0,
+        Some("audit") => 2,
+        _ => 1,
+    })
+}
+
+/// A hash of a few points of the `n` guest bytes at `a`: eight of 512 bytes, or 32 of 128 bytes in a
+/// small part (the small levels share one block, most of it empty).
+fn sample(a: u64, n: usize) -> u64 {
+    if n <= 1024 {
+        return hash(a, n);
+    }
+    let (points, len) = if n <= 1 << 16 { (32, 128) } else { (8, 512) };
+    (0..points).fold(n as u64, |h, k| h.rotate_left(17) ^ hash(a + ((n - len) * k / (points - 1)) as u64, len))
+}
+
+/// Bytes read whole by the checks, points' looks, parts they found changed, changes only a whole
+/// read found (in `audit` mode, or by a calm texture's rare one), and the last report's time.
+static WHOLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static LOOKS: AtomicU64 = AtomicU64::new(0);
+static LOOK_HITS: AtomicU64 = AtomicU64::new(0);
+static LOOK_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn calm_report() {
+    static LAST: parking_lot::Mutex<Option<(std::time::Instant, u64, u64)>> = parking_lot::Mutex::new(None);
+    let mut l = LAST.lock();
+    let now = std::time::Instant::now();
+    let (b, us) = (WHOLE_BYTES.load(Ordering::Relaxed), STATS[WORK_US].load(Ordering::Relaxed));
+    match *l {
+        None => *l = Some((now, b, us)),
+        Some((t, b0, us0)) if now - t >= std::time::Duration::from_secs(30) => {
+            let s = (now - t).as_secs_f64();
+            crate::info!("native textures: checks: {:.0} MiB a second read whole, the thread {:.1} % busy; {} looks at points, {} parts changed there, {} changes only a whole read found", (b - b0) as f64 / 1048576.0 / s, (us - us0) as f64 / 1e4 / s, LOOKS.load(Ordering::Relaxed), LOOK_HITS.load(Ordering::Relaxed), LOOK_MISSES.load(Ordering::Relaxed));
+            *l = Some((now, b, us));
+        }
+        _ => {}
+    }
+}
+
 /// The hashes of `parts` (`UNMAPPED` for those not mapped), on several threads when large.
 fn hash_parts(base: u64, plan: &Plan, parts: &[usize], mapped: &[bool]) -> Vec<u64> {
     let out: Vec<AtomicU64> = parts.iter().map(|_| AtomicU64::new(UNMAPPED)).collect();
@@ -785,6 +844,11 @@ pub fn take_ready() -> Vec<Ready> {
 struct Seen {
     generation: u64,
     hashes: Vec<u64>,
+    /// Each part's points (`sample`) just before it was last hashed; the whole reads in a row that
+    /// found nothing, and the check the next one is due at.
+    samples: Vec<u64>,
+    calm: u32,
+    next_whole: u64,
     checks: u64,
     base: u64,
     plan: Arc<Plan>,
@@ -941,7 +1005,7 @@ fn worker(rx: std::sync::mpsc::Receiver<Batch>) {
                         *h = ZEROED;
                     }
                 }
-                Seen { generation: j.generation, hashes, checks: 0, base: j.base, plan: j.plan.clone(), region: j.region, last: 0 }
+                Seen { generation: j.generation, samples: vec![0; hashes.len()], calm: 0, next_whole: 1, hashes, checks: 0, base: j.base, plan: j.plan.clone(), region: j.region, last: 0 }
             };
             let s = seen.entry(j.key).or_insert_with(fresh);
             if s.generation != j.generation || s.hashes.len() != n {
@@ -962,6 +1026,7 @@ fn worker(rx: std::sync::mpsc::Receiver<Batch>) {
         }
         BATCHES.fetch_add(1, Ordering::Relaxed);
         add(WORK_US, t0.elapsed().as_micros() as u64);
+        calm_report();
     }
 }
 
@@ -991,7 +1056,11 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
     if !known {
         add(UNKNOWN, 1);
     }
-    let every = !known && s.checks % 8 == 1;
+    let turn = !known && s.checks % 8 == 1;
+    let block = super::images::block_format(j.key.format);
+    let depth = matches!(j.key.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D16_UNORM | vk::Format::R32_SFLOAT);
+    let mode = if calm_mode() == 2 || block || (!depth && plan.range(0).1 >= CALM_PLAIN) { calm_mode() } else { 0 };
+    let every = turn && (mode != 1 || s.checks >= s.next_whole);
     let n = plan.parts();
     let written = |i: usize| -> bool {
         if whole {
@@ -1001,7 +1070,22 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
         let (a, e) = (base + o, base + o + l);
         ranges.iter().any(|&(b, m)| b < e && a < b.saturating_add(m))
     };
-    let reads: Vec<usize> = (0..n).filter(|&i| every || s.hashes[i] == ZEROED || written(i)).collect();
+    let real = |h: u64| h != NONE && h != UNMAPPED && h != ZEROED;
+    let mut looked = Vec::new();
+    if turn && !every {
+        let all: Vec<usize> = (0..n).collect();
+        let table = map_table(base, plan, &all);
+        let _readers = crate::mem::GUEST_READERS.read();
+        let mapped = mapped_now(&table, base, plan, &all);
+        looked = vec![false; n];
+        for i in 0..n {
+            let (o, l) = plan.range(i);
+            looked[i] = !(real(s.hashes[i]) && mapped[i]) || sample(base + o, l as usize) != s.samples[i];
+            LOOK_HITS.fetch_add((looked[i] && real(s.hashes[i])) as u64, Ordering::Relaxed);
+        }
+        LOOKS.fetch_add(1, Ordering::Relaxed);
+    }
+    let reads: Vec<usize> = (0..n).filter(|&i| every || s.hashes[i] == ZEROED || looked.get(i).copied().unwrap_or(false) || written(i)).collect();
     if reads.is_empty() {
         return None;
     }
@@ -1009,7 +1093,29 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
     let table = map_table(base, plan, &reads);
     let readers = crate::mem::GUEST_READERS.read();
     let mapped = mapped_now(&table, base, plan, &reads);
+    // (The points before the whole: a write between the two shows in the points at the next look.)
+    let mut unseen = Vec::new();
+    if mode != 0 {
+        for (k, &i) in reads.iter().enumerate().filter(|&(k, _)| mapped[k]) {
+            let (o, l) = plan.range(i);
+            let v = sample(base + o, l as usize);
+            unseen.push((k, v == s.samples[i]));
+            s.samples[i] = v;
+        }
+    }
     let hs = hash_parts(base, plan, &reads, &mapped);
+    WHOLE_BYTES.fetch_add(reads.iter().zip(&mapped).filter(|(_, m)| **m).map(|(&i, _)| plan.range(i).1).sum(), Ordering::Relaxed);
+    // (A part that shows makes the next turn read the whole texture: only a change no part shows is missed.)
+    let shown = unseen.iter().any(|&(k, same)| !same && real(s.hashes[reads[k]])) || !ranges.is_empty() || whole;
+    for (k, same) in unseen {
+        let i = reads[k];
+        if same && !shown && every && real(s.hashes[i]) && hs[k] != s.hashes[i] && !written(i) {
+            let m = LOOK_MISSES.fetch_add(1, Ordering::Relaxed);
+            if m < 40 || s.calm >= CALM_AFTER {
+                crate::info!("native textures: a change the points did not show: {:#x} {}x{}x{} {:?}, part {i} of {n} ({} bytes), check {}, calm {}", base, j.key.width, j.key.height, j.key.layers, j.key.format, plan.range(i).1, s.checks, s.calm);
+            }
+        }
+    }
     // (A part not mapped now is left as it is; one the first fill zeroed is copied in once
     // mapped; one not hashed before only when written since the first fill read it.)
     let mut up = Vec::new();
@@ -1030,6 +1136,12 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
             }
             up.push(i);
         }
+    }
+    if !up.is_empty() {
+        (s.calm, s.next_whole) = (0, s.checks);
+    } else if every {
+        s.calm += 1;
+        s.next_whole = s.checks + (8u64 << (2 * s.calm.saturating_sub(CALM_AFTER)).min(16)).min(if block { CALM_MAX } else { CALM_MAX_PLAIN });
     }
     if up.is_empty() {
         return None;

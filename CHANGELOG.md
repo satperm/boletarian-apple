@@ -2,6 +2,13 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.4
+
+- Macs with 24 GB: far fewer long frames while moving through a level. The port read every texture in sight whole twice a second to
+  notice changes, up to 5 GB a second, and macOS kept unpacking and packing memory for it. Textures that have stopped changing are
+  now looked at in a few points and read whole only now and then. In 1-1's walk with 12 GB of an M3 Max's 36 GB held back, long
+  frames after the load went from 34 to 13-19 and their sum from 2.0 s to 0.7-0.9 s. Less work for the CPU on every Mac.
+
 ## 0.1.3
 
 - At 60 FPS each frame stands for the same number of the screen's refreshes: 580-596 of 600 at the places that hold 60, where it was
