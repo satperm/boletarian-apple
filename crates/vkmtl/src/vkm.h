@@ -235,6 +235,9 @@ NSString *vkm_cache_dir(void);
 id<MTLLibrary> vkm_metallib_build(id<MTLDevice> dev, NSString *src, NSString *name, char *const *flags);
 id<MTLLibrary> vkm_metallib_load(id<MTLDevice> dev, NSString *src, const char *opts, NSString **name);
 void vkm_metallib_make(NSString *src, NSString *name, char *const *flags);
+void vkm_metallib_keep(id<MTLLibrary> lib, NSString *name); // (a library compiled in the process, where there is no compiler to run)
+BOOL vkm_library_write(id<MTLLibrary> lib, NSString *path); // libkeep.m
+BOOL vkm_tools_there(void);
 void vkm_archive_setup(id<MTLDevice> dev);
 // A pipeline from the archives, else compiled and kept for the next session (`metallib.m`).
 id<MTLComputePipelineState> vkm_make_compute(VkmDevice *d, MTL4ComputePipelineDescriptor *pd, NSError **e);

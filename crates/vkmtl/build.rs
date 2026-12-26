@@ -7,7 +7,7 @@ fn main() {
     }
     let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let srcs = ["inst.m", "mem.m", "desc.m", "cmd.m", "gfx.m", "sync.m", "wsi.m", "proc.m", "prof.m", "cache.m", "metallib.m", "mfx.m", "fg.m", "alias.m", "cull.m", "vis.m"];
+    let srcs = ["inst.m", "mem.m", "desc.m", "cmd.m", "gfx.m", "sync.m", "wsi.m", "proc.m", "prof.m", "cache.m", "metallib.m", "libkeep.m", "mfx.m", "fg.m", "alias.m", "cull.m", "vis.m"];
     let mut names = Vec::new();
     for s in srcs {
         let p = dir.join("src").join(s);

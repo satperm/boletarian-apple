@@ -11,6 +11,7 @@ The game's own code, recompiled to arm64 on your Mac and drawn with Metal 4.</p>
 <a href="https://github.com/satperm/boletarian-apple/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/satperm/boletarian-apple?style=flat&color=2ea44f"></a>
 <br>
 <a href="#performance"><img alt="57.5 FPS on an M3 Max at native 1080p" src="https://img.shields.io/badge/M3%20Max%20native%201080p-57.5%20FPS-2ea44f"></a>
+<a href="#performance"><img alt="54.8 FPS on an M5 Pro at native 1080p" src="https://img.shields.io/badge/M5%20Pro%20native%201080p-54.8%20FPS-2ea44f"></a>
 <img alt="macOS 27 or later" src="https://img.shields.io/badge/macOS-27%2B-000000?logo=apple">
 <img alt="Apple Silicon, arm64" src="https://img.shields.io/badge/Apple%20Silicon-native%20arm64-000000?logo=apple">
 <img alt="Metal 4" src="https://img.shields.io/badge/Metal-4-8a8a8a">
@@ -34,8 +35,8 @@ Boletarian Apple is an unofficial macOS port of the PS5 version of Demon's Souls
 - **The graphics half.** The renderer's Vulkan calls go straight to Metal 4 through a layer written for this game. There
   is no MoltenVK, and the game's shaders are compiled ahead from its files.
 
-**Status: 0.1.0, first release.** Every level loads and runs without errors in automated tours, and the game is being
-played from the start on one Mac (M3 Max, 36 GB). A full playthrough has not been done yet, and no other Mac has been tested.
+**Status: 0.1.1, an early release.** Every level loads and runs without errors in automated tours, and the game is being
+played from the start on two Macs (M3 Max with 36 GB, M5 Pro with 24 GB). A full playthrough has not been done yet.
 
 <table>
 <tr><td width="50%"><img src="docs/images/ritual-path.jpg" alt="The Ritual Path"><br><sub>The Ritual Path</sub></td><td width="50%"><img src="docs/images/dragon-god.jpg" alt="The Dragon God"><br><sub>The Dragon God</sub></td></tr>
@@ -70,7 +71,7 @@ played from the start on one Mac (M3 Max, 36 GB). A full playthrough has not bee
 
 | | |
 |---|---|
-| Mac | Apple Silicon with **24 GB of memory or more**. The game uses 20-25 GB. Only an M3 Max with 36 GB has been tested |
+| Mac | Apple Silicon with **24 GB of memory or more**. The game uses 20-25 GB: with 24 GB close other big programs first. Tested on an M3 Max (36 GB) and an M5 Pro (24 GB) |
 | macOS | **27 or later.** The port is made for Metal 4 on macOS 27 alone: macOS 26 and older are not supported and the app does not open there |
 | Disk | The game folder (about 83 GB) and about 6 GB for prepared shaders and native code |
 | Game | Your own copy of Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version **01.007.000**, as a folder with `eboot.bin`, `sce_sys` and the data folders. `eboot.bin` and the two libraries `libc.prx` and `libSceNpCppWebApi.prx` in `sce_module` have to be decrypted already (in place, or in the folder's `decrypted` folder) |
@@ -108,29 +109,30 @@ available once the native game has been built. **Share on GitHub…** opens an i
 Macs are welcome.
 
 **57.5 FPS on average over every level: native 1080p, no upscaler, no generated frames.** M3 Max (30 GPU cores, 36 GB), High Power
-mode, macOS 27.3.1, the launcher's own benchmark of 26 December 2026:
+mode, macOS 27.3.1, the launcher's own benchmark of 26 December 2026. **An M5 Pro** (20 GPU cores, 24 GB) comes to **54.8**: that run,
+with 0.1.0, was still compiling shaders while it measured, which 0.1.1 does before the game starts.
 
-| Level | | FPS | 1% low |
-|---|---|---:|---:|
-| The Nexus | `██████████████████░░` | **55.3** | 51 |
-| Boletaria 1-1 | `██████████████████░░` | **53.7** | 51 |
-| Boletaria 1-2 | `████████████████████` | **59.8** | 52 |
-| Boletaria 1-3 | `██████████████████░░` | **55.5** | 51 |
-| Boletaria 1-4 | `██████████████████░░` | **54.4** | 48 |
-| Stonefang 2-1 | `████████████████████` | **59.9** | 58 |
-| Stonefang 2-2 | `████████████████████` | **59.9** | 56 |
-| Stonefang 2-3 | `████████████████████` | **59.8** | 52 |
-| Latria 3-1 | `██████████████████░░` | **53.6** | 48 |
-| Latria 3-2 | `████████████████████` | **59.9** | 58 |
-| Latria 3-3 | `████████████████████` | **59.9** | 58 |
-| Shrine of Storms 4-1 | `████████████████████` | **59.3** | 55 |
-| Shrine of Storms 4-2 | `████████████████████` | **59.9** | 57 |
-| Shrine of Storms 4-3 | `████████████████████` | **59.9** | 58 |
-| Valley of Defilement 5-1 | `███████████████████░` | **57.9** | 43 |
-| Valley of Defilement 5-2 | `██████████████████░░` | **55.4** | 42 |
-| Valley of Defilement 5-3 | `██████████████████░░` | **55.0** | 41 |
+| Level | M3 Max | FPS | 1% low | M5 Pro, FPS | 1% low |
+|---|---|---:|---:|---:|---:|
+| The Nexus | `██████████████████░░` | **55.3** | 51 | **57.6** | 46 |
+| Boletaria 1-1 | `██████████████████░░` | **53.7** | 51 | **51.7** | 29 |
+| Boletaria 1-2 | `████████████████████` | **59.8** | 52 | **59.1** | 44 |
+| Boletaria 1-3 | `██████████████████░░` | **55.5** | 51 | **48.4** | 25 |
+| Boletaria 1-4 | `██████████████████░░` | **54.4** | 48 | **51.3** | 28 |
+| Stonefang 2-1 | `████████████████████` | **59.9** | 58 | **59.9** | 57 |
+| Stonefang 2-2 | `████████████████████` | **59.9** | 56 | **57.3** | 32 |
+| Stonefang 2-3 | `████████████████████` | **59.8** | 52 | **59.5** | 45 |
+| Latria 3-1 | `██████████████████░░` | **53.6** | 48 | **45.0** | 26 |
+| Latria 3-2 | `████████████████████` | **59.9** | 58 | **59.4** | 46 |
+| Latria 3-3 | `████████████████████` | **59.9** | 58 | **59.7** | 51 |
+| Shrine of Storms 4-1 | `████████████████████` | **59.3** | 55 | **54.7** | 33 |
+| Shrine of Storms 4-2 | `████████████████████` | **59.9** | 57 | **54.0** | 41 |
+| Shrine of Storms 4-3 | `████████████████████` | **59.9** | 58 | **54.3** | 42 |
+| Valley of Defilement 5-1 | `███████████████████░` | **57.9** | 43 | **54.8** | 36 |
+| Valley of Defilement 5-2 | `██████████████████░░` | **55.4** | 42 | **55.6** | 42 |
+| Valley of Defilement 5-3 | `██████████████████░░` | **55.0** | 41 | **55.0** | 41 |
 
-No frame of the run took longer than 33 ms, and the game used 20.1 GB of memory at most. The hero stands still at each level's start; in play the
+No frame of the M3 Max's run took longer than 33 ms, and the game used 20.1 GB of memory at most. The hero stands still at each level's start; in play the
 first arena before the castle gives about 52 FPS and the heaviest bosses' arenas 47-52. With frame interpolation: about 47 frames drawn, 94 shown. A Mac that is hot
 (right after the first start's shader preparation, for one) gives less: the same benchmark then came to 50.4.
 
@@ -141,7 +143,8 @@ them under 50.
 
 ## Known issues
 
-- Only one Mac has been tested. Macs with 16 or 18 GB are not supported yet.
+- Only two Macs have been tested. Macs with 16 or 18 GB are not supported yet.
+- On a Mac with 24 GB macOS compresses and swaps part of the game's memory (1.4 GB of swap in a benchmark on an M5 Pro).
 - Now and then macOS keeps some of the game's GPU memory after the game has ended (seen in about 1 run of 50, 4-11 GB). Only
   a restart gives it back. The launcher says so when it finds a lot held.
 - Changing the menu or subtitle language makes the menu pause for a moment at each step.
@@ -162,6 +165,8 @@ sent until you submit it. Benchmark reports are shared the same way. Never attac
 - **MetalFX with a slider.** The drawn size in steps of 5% (95, 90, 85… down to 50% of the output) instead of one preset, up to 1440p and 4K output,
   and 100% as pure anti-aliasing in place of the game's own.
 - **Dynamic resolution.** The slider's value as a floor: the drawn size follows the GPU's load, so that heavy fights keep the frame rate.
+- **A steady 60.** Some light places stay at 55 FPS while neither the graphics chip nor the processor is full: find what waits. Then culling of hidden
+  objects on the GPU for everything large, shadow maps kept for what does not move, cheaper smoke, native code tuned to the player's own chip.
 - **More of Metal 4.** To be measured one by one, kept only when they pay:
   - flexible pipeline states: one general pipeline at once, the specialised one later, for a much shorter shader preparation;
   - pipeline harvesting and ahead-of-time compilation per GPU family, for the same reason;

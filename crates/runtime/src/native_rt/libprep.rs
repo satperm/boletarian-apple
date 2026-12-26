@@ -211,7 +211,16 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     let part = g.partitioned;
     // (How the translations are kept, in the key: a new form prepares again, which reads every
     // translation through it, so a cache of the old form is moved into the new before play.)
-    let base = base_key(&g, exact);
+    let made_for = base_key(&g, exact);
+    // (A pass that packs the stores meets every program again, those noted done before too: only
+    // what it meets goes into the new stores, and the launcher puts them in the old ones' place.
+    // Without this a second preparation kept the pipelines alone and lost every compute program,
+    // 2026-12-26.)
+    let mut base = made_for;
+    if let Some(pass) = std::env::var_os("DS_COMPACT_PASS").filter(|v| !v.is_empty()) {
+        base.bytes(b"pass");
+        base.bytes(pass.to_string_lossy().as_bytes());
+    }
     crate::info!("native prepare: on {threads} workers (driver {}, translator {}); exact write-back marks {}; graphics pipelines by stage: {} ({})", g.driver_id, rdna::SOURCE_HASH, if exact { "on" } else { "off" }, if g.gfx_libs.is_some() { "on" } else { "off" }, g.gpl_said);
     // (Play runs in alone mode, its modules marked: prepared without it, the translations and
     // pipelines made are ones play never asks for, run -082109, NATIVE-FINDINGS.md 2026-12-06.)
@@ -222,10 +231,13 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     // 1,200 s and graphics 355 s, NATIVE-FINDINGS.md: in thousandths of the whole.)
     // (The kept variants' part: ~9,000 variants of a player's play at ~0.9 s each compiled,
     // about a tenth of a cold preparation.)
-    let (w_cs, w_gfx, w_kept) = match (do_cs, do_gfx, do_kept) {
-        (true, true, true) => (700, 200, 100),
-        (true, true, false) => (770, 230, 0),
-        _ => (1000, 1000, 1000),
+    // (On the Macs of 2026-12-26 compute took 570-620 s, graphics 350-470 s, the pairs about 60 s.)
+    let (w_cs, w_gfx, w_kept, w_pairs) = match (do_cs, do_gfx, do_kept, do_pairs) {
+        (true, true, true, true) => (560, 340, 30, 70),
+        (true, true, true, false) => (600, 370, 30, 0),
+        (true, true, false, true) => (570, 360, 0, 70),
+        (true, true, false, false) => (610, 390, 0, 0),
+        _ => (1000, 1000, 1000, 1000),
     };
     if do_cs {
         PROGRESS.cur_w.store(w_cs, Ordering::Relaxed);
@@ -252,8 +264,12 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if do_pairs && !stopped() {
         let list = |d: &str| src.list(d).map(|v| v.into_iter().map(|e| (e.name, e.dir)).collect()).unwrap_or_default();
         let read = |p: &str| src.read(p).map_err(|e| e.to_string());
+        PROGRESS.cur_w.store(w_pairs, Ordering::Relaxed);
         let techniques = super::pairprep::read_techniques(&list, &read);
         super::pairprep::prepare(&f, &store, base, part, &bundles, &techniques, &|n, size, line, job| on_workers(n, threads, size, line, job));
+        if !stopped() {
+            PROGRESS.part_done();
+        }
     }
     store.flush();
     let (hits, misses, unkept, hit_ms, miss_ms, moved) = ::native::exec::trcache::stats();
@@ -271,7 +287,7 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     Progress::end();
     // (The launcher's marker: prepared for this translator, driver and set of switches, `key`.)
     if parts.is_empty() {
-        let key = prepared_key(base);
+        let key = prepared_key(made_for);
         let dev = (g.name.clone(), driver_number(&g.driver_id));
         write_marker(&dev, &key, bundles.len(), bad.len(), t0.elapsed().as_secs_f64());
     }
@@ -332,13 +348,18 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
     base
 }
 
+/// The form of the pipelines made ahead (`pairprep`), in `prepared.txt` beside the key: shaders
+/// prepared before it (0.1.0 made none for a new player) ask for another preparation, which
+/// finds the programs made and makes only the pipelines.
+const PAIRS: u32 = 1;
+
 /// The launcher's check for the native renderer (`--translation-fingerprint`): the device, its
-/// driver and the preparation's key, as `prepared.txt` names them.
-pub fn check_lines() -> Result<[String; 3], String> {
+/// driver, the preparation's key and its pipelines' form, as `prepared.txt` names them.
+pub fn check_lines() -> Result<[String; 4], String> {
     ::native::store::set_device_for_store();
     let g = ::native::gpu::Gpu::new()?;
     let key = prepared_key(base_key(&g, super::exec::exact_for_preparation()));
-    Ok([format!("device = {}", g.name), format!("driver = {}", driver_number(&g.driver_id)), format!("translation = {key}")])
+    Ok([format!("device = {}", g.name), format!("driver = {}", driver_number(&g.driver_id)), format!("translation = {key}"), format!("pairs = {PAIRS}")])
 }
 
 /// `prepared.txt` in the shaders folder, as the compute step writes it (`compbench::write_marker`):
@@ -350,7 +371,7 @@ fn write_marker(dev: &(String, String), key: &str, bundles: usize, bad: usize, s
     };
     let m = dir.join("prepared.txt");
     let t = format!(
-        "# The game's shaders prepared ahead for the native renderer (dsport --native-prepare); written when they were done\ndate = {}\nprograms = {bundles} files\nfailed = {bad}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ntranslation = {key}\n",
+        "# The game's shaders prepared ahead for the native renderer (dsport --native-prepare); written when they were done\ndate = {}\nprograms = {bundles} files\nfailed = {bad}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ntranslation = {key}\npairs = {PAIRS}\n",
         crate::utc_stamp(),
         dev.0,
         dev.1

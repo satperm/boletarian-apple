@@ -12,7 +12,10 @@
 //! - **The states.** A pass draws in one to six states (targets, blending, the pixel stage's
 //!   outputs, the instance's base), learned from the variants play kept whose pair is known, and
 //!   saved beside the shaders (`pass-states.txt`) so another home without play has them. Of the
-//!   kept variants 99.9% had a state another pair of their pass had shown.
+//!   kept variants 99.9% had a state another pair of their pass had shown. A new player has no
+//!   play to learn from: `STATES` has the 41 states of the 11 passes known so far (without it, a
+//!   first benchmark on a new Mac made ~3,700 pipelines while it ran, 73 of its frames waiting
+//!   for them, 2026-12-26).
 //!
 //! Made in the general forms (`exec::general_of`), those a first draw waits for; the variants for
 //! the meshes' vertex formats are made behind them in play, as before.
@@ -27,6 +30,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+/// The passes' states known ahead, in `pass-states.txt`'s form: targets, blending and outputs only.
+const STATES: &str = include_str!("pass-states.txt");
 
 /// A stage of the game's files: its bundle and place in it.
 type At = (usize, usize);
@@ -184,7 +190,7 @@ pub(super) fn prepare(
     }
     let file = super::native_cache().join("pass-states.txt");
     let told = std::fs::read_to_string(&file).unwrap_or_default();
-    for l in told.lines() {
+    for l in told.lines().chain(STATES.lines()) {
         if let Some((p, v)) = l.split_once(' ')
             && let (Ok(p), Some(s)) = (p.parse::<u32>(), super::prep::decode(v).as_ref().and_then(State::of))
         {
@@ -312,6 +318,16 @@ fn stage(b: &Bundle, i: usize) -> Option<Stage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_known_states_read() {
+        for l in super::STATES.lines() {
+            let (p, v) = l.split_once(' ').expect("a pass and its state");
+            assert!(p.parse::<u32>().is_ok(), "{l}");
+            assert!(crate::native_rt::prep::decode(v).as_ref().and_then(super::State::of).is_some(), "{l}");
+        }
+        assert_eq!(super::STATES.lines().count(), 41);
+    }
+
     #[test]
     fn a_material_names_its_bundle_and_techniques() {
         let path = b"$/materials/x/****/bundledshaders_1.csdr";

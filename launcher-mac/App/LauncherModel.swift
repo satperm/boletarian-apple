@@ -253,12 +253,13 @@ final class LauncherModel: ObservableObject {
         guard let game else { return end(status: -1, message: nil) }
         let progress = prepareProgress
         for f in [progress, prepareStop] { try? FileManager.default.removeItem(at: f) }
-        Shaders.dropUnfinished(layout.shaders)
+        Shaders.keepUnfinished(layout.shaders)
         var e = baseEnvironment(home: layout.data, game: game)
         e["VKM_ARCHIVE_COMPACT"] = "1"
         e["DS_COMPACT_PASS"] = String(Int(Date().timeIntervalSince1970))
-        let memory = Int(ProcessInfo.processInfo.physicalMemory >> 30)
-        e["DS_NATIVE_PREPARE_THREADS"] = String(max(2, min(ProcessInfo.processInfo.processorCount - 2, memory / 2)))
+        // (Not fewer for the memory: the preparation takes its jobs by the memory free itself. By 2 GB a worker an 18-core
+        // Mac with 24 GB worked with 12 and had 22 GB free, 2026-12-26.)
+        e["DS_NATIVE_PREPARE_THREADS"] = String(max(2, ProcessInfo.processInfo.processorCount - 1))
         let l = log("shaders")
         logURL = l
         step = Step(kind: .shaders, fraction: nil, started: Date(), detail: "reading the game's materials")
@@ -277,7 +278,7 @@ final class LauncherModel: ObservableObject {
                     self.stopping = false
                     return self.next()
                 }
-                Shaders.dropUnfinished(self.layout.shaders)
+                Shaders.keepUnfinished(self.layout.shaders)
                 if skipped {
                     self.stopping = false
                     self.step = nil

@@ -2289,6 +2289,13 @@ fn look_shift() -> u32 {
 /// executor starts on a large submission before the walk has finished it: the walk of a ~26,000
 /// dword graphics submission took ~9 ms of a heavy frame's ~18 ms of the executor's idle (run
 /// -030038). 0: a submission's ops sent once it is walked, as before 2026-11-30.
+/// (With `lead`: the first parts of a frame's first pass were waited for by an idle GPU.)
+const LEAD_OPS: usize = 64;
+
+/// The title has handed over work the executor has not been given yet (as of the last part it took): what is recorded
+/// goes with it.
+static MORE_COMES: AtomicBool = AtomicBool::new(false);
+
 fn stream_ops() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| if alone() { std::env::var("DS_NATIVE_WALK_STREAM_OPS").ok().and_then(|v| v.parse().ok()).unwrap_or(384) } else { 0 })
@@ -10771,6 +10778,8 @@ enum Op {
 
 struct Sub {
     queue: u32,
+    /// The title had handed over more submissions when this one was sent.
+    more: bool,
     ops: Vec<Op>,
     upload_bytes: u64,
 }
@@ -11691,7 +11700,7 @@ impl Front {
         if !first.is_empty() {
             let bytes: u64 = first.iter().map(|i| i.1.len() as u64).sum();
             self.stats.held_first += first.len() as u64;
-            held.insert(0, Sub { queue: 0, ops: vec![Op::Upload(first)], upload_bytes: bytes });
+            held.insert(0, Sub { queue: 0, ops: vec![Op::Upload(first)], upload_bytes: bytes, more: true });
         }
         // (Each queue's first held submission takes them first.)
         let mut seen: HashSet<u32> = HashSet::new();
@@ -12180,7 +12189,7 @@ impl Front {
             *ALONE_WALKED.lock().entry(self.queue).or_insert(0) += 1;
         }
         self.ops_hint.insert(self.queue, self.ops.len());
-        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes };
+        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes, more: super::shadow::more_handed() };
         self.stats.subs += 1;
         if self.exact && hold_frame() && !continuous() {
             self.held.push(sub);
@@ -12197,12 +12206,13 @@ impl Front {
     /// the submission's end comes with its last part.
     pub fn stream(&mut self) {
         let n = stream_ops();
+        let n = if n > LEAD_OPS && ::native::exec::lead() { LEAD_OPS } else { n };
         if n == 0 || self.dead || self.ops.len() < n || (self.exact && hold_frame() && !continuous()) {
             return;
         }
         self.flush_takes();
         self.ops_hint.insert(self.queue, self.ops.len());
-        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: std::mem::take(&mut self.upload_bytes) };
+        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: std::mem::take(&mut self.upload_bytes), more: true };
         self.stretch_start = 0;
         self.stats.streamed += 1;
         let ts = Instant::now();
@@ -16168,6 +16178,8 @@ struct Run {
     list_rep: [u64; 6],
     /// The items sent at the last idle flush (`flush_idle`).
     flushed_at: u64,
+    /// The last part taken was not its submission's end (`Front::stream`).
+    partial: bool,
     /// The look-ahead's pairs and shapes met (`take`; the lister's `Prebuild` has them too, and
     /// the work for one not met), the last of each.
     #[allow(clippy::type_complexity)]
@@ -16624,6 +16636,8 @@ impl Run {
         if self.lost.is_some() {
             return;
         }
+        self.partial = ::native::exec::lead() && (s.more || !matches!(s.ops.last(), Some(Op::End)));
+        MORE_COMES.store(self.partial, Ordering::Relaxed);
         for o in &s.ops {
             match o {
                 Op::Write { addr, data, .. } => self.labels.queued(*addr, data.len() as u64, s.queue, self.flips),
@@ -17048,8 +17062,9 @@ impl Run {
                 self.note_blocked(q);
             }
             let Some(q) = chosen else {
-                // (Alone mode: a label the queues wait for may need the work submitted so far.)
-                if alone() {
+                // (Alone mode: a label the queues wait for may need the work submitted so far. Not where nothing is queued
+                // and more is on its way, `MORE_COMES`: each part of a submission went by itself.)
+                if alone() && !(self.partial && self.queues.values().all(|q| q.is_empty())) {
                     if exact_wb() && (self.maybe_held || self.gather_due) {
                         let _ = self.guest_point(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, None, true);
                         self.stats.forced_points += 1;
@@ -23581,7 +23596,7 @@ impl Lister {
     /// Whether a submission's end held (`join_ends`) is to go now: held 1 ms, or fewer than two
     /// submissions left for the GPU before it.
     fn late_due(&self) -> bool {
-        self.late.is_some_and(|t| t.elapsed() > Duration::from_millis(1)) || self.ex.backlog() < 2
+        self.late.is_some_and(|t| t.elapsed() > Duration::from_millis(1)) || (self.ex.backlog() < 2 && !MORE_COMES.load(Ordering::Relaxed))
     }
 
     /// The end held submitted, its effects with it.
@@ -28309,7 +28324,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), lane_copied: Default::default(), lane_gen: 0, gpu_ever: Pages::default(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), pending_max: 0, pending_prune: 256, gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), late: None, late_pages: Pages::default(), late_from: 0, own_thread: false, gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), pg_copy: BTreeMap::new(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, partial: false, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), lane_copied: Default::default(), lane_gen: 0, gpu_ever: Pages::default(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), pending_max: 0, pending_prune: 256, gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), late: None, late_pages: Pages::default(), late_from: 0, own_thread: false, gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), pg_copy: BTreeMap::new(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
@@ -28622,7 +28637,13 @@ fn run(rx: Receiver<Msg>) {
         }
         let idle = r.queues.values().all(|q| q.is_empty());
         EXEC_STARVED.store(!idle && r.lost.is_none(), Ordering::Relaxed);
-        if idle {
+        // (While more comes (`MORE_COMES`) what is recorded is not submitted for want of work: a frame of the Nexus went in 52
+        // submissions and not 24, and took 3 % longer. A pass goes early where the GPU runs dry, `Exec::feed_gpu`; after a
+        // millisecond without the next part all goes, as ever.)
+        let part = idle && r.partial && check.is_none();
+        if part {
+            r.k.hand();
+        } else if idle {
             if let Some(c) = check.take() {
                 if Instant::now() < c.deadline {
                     let reply = c.reply.clone();
@@ -28699,7 +28720,7 @@ fn run(rx: Receiver<Msg>) {
         let tw = Instant::now();
         let got = match ::native::gpu::hot_look(&rx) {
             Some(m) => Ok(m),
-            None => rx.recv_timeout(Duration::from_millis(if idle { 20 } else { 1 })),
+            None => rx.recv_timeout(Duration::from_millis(if idle && !part { 20 } else { 1 })),
         };
         if idle {
             r.stats.idle += tw.elapsed();
@@ -28707,6 +28728,10 @@ fn run(rx: Receiver<Msg>) {
             r.stats.blocked += tw.elapsed();
         }
         r.publish();
+        if part && matches!(got, Err(RecvTimeoutError::Timeout)) {
+            r.partial = false;
+            MORE_COMES.store(false, Ordering::Relaxed);
+        }
         if matches!(got, Ok(Msg::Sub(_) | Msg::Frame(_))) {
             holds_since = None;
             TITLE_HOLDS.store(0, Ordering::Release);

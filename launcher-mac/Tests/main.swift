@@ -22,7 +22,7 @@ do {
     check(LaunchSettings(text: s.text) == s, "defaults round trip")
     check(LaunchSettings(text: "") == s, "no file: defaults")
     s.gameDir = URL(fileURLWithPath: "/Games/Demon's Souls = 1/app0")
-    s.picture = .metalfx; s.frameInterpolation = true; s.cap = .thirty; s.metalHUD = true; s.vibration = false; s.showLauncher = false
+    s.scale = 85; s.picture = .metalfx; s.frameInterpolation = true; s.cap = .thirty; s.metalHUD = true; s.vibration = false; s.showLauncher = false
     s.others = ["DS_NATIVE_X=3", "future = 5", "# a note"]
     check(LaunchSettings(text: s.text) == s, "round trip: \(s.text)")
     let e = s.environment
@@ -74,9 +74,10 @@ do {
 
 // The shaders' marker, progress and stores.
 do {
-    let f = "device = Apple M3 Max (vkmtl, Metal 4)\ndriver = 4096\ntranslation = native-1\n"
+    let f = "device = Apple M3 Max (vkmtl, Metal 4)\ndriver = 4096\ntranslation = native-1\npairs = 1\n"
     check(Shaders.ready(prepared: "# x\ndate = 1\nprograms = 5 files\n" + f, fingerprint: f), "prepared")
     check(!Shaders.ready(prepared: f, fingerprint: f.replacingOccurrences(of: "4096", with: "4097")), "another driver")
+    check(!Shaders.ready(prepared: f.replacingOccurrences(of: "pairs = 1\n", with: ""), fingerprint: f), "prepared by 0.1.0, without the pipelines")
     check(!Shaders.ready(prepared: "", fingerprint: "") && !Shaders.ready(prepared: f, fingerprint: ""), "nothing known is not ready")
     check(Shaders.fraction("250 1000\n250 1000\n") == 0.25 && Shaders.fraction("x") == nil && Shaders.fraction("5 0") == nil, "progress")
     let s = tmp.appendingPathComponent("shaders")
@@ -85,6 +86,11 @@ do {
     check(read(s.appendingPathComponent("vkmtl/archive/a")) == "new", "the new store in place")
     check(read(s.appendingPathComponent("vkmtl/metallib/b")) == "lib", "a store without a new one stays")
     check(!fm.fileExists(atPath: s.appendingPathComponent("vkmtl/archive.new").path) && !fm.fileExists(atPath: s.appendingPathComponent("vkmtl/archive.old").path), "nothing left over")
+    write("part", "shaders/vkmtl/archive.new/s2-1.mtl4archive"); write("half", "shaders/vkmtl/archive.new/s2-2.tmp"); write("lib", "shaders/vkmtl/metallib.new/b")
+    Shaders.keepUnfinished(s)
+    check(read(s.appendingPathComponent("vkmtl/archive/s2-1.mtl4archive")) == "part", "a stopped preparation's pipelines are kept")
+    check(read(s.appendingPathComponent("vkmtl/archive/a")) == "new" && read(s.appendingPathComponent("vkmtl/metallib/b")) == "lib", "beside those before")
+    check(!fm.fileExists(atPath: s.appendingPathComponent("vkmtl/archive.new").path) && !fm.fileExists(atPath: s.appendingPathComponent("vkmtl/metallib.new").path) && !fm.fileExists(atPath: s.appendingPathComponent("vkmtl/archive/s2-2.tmp").path), "no half file")
 }
 
 // Saves: never lost.
@@ -179,6 +185,19 @@ do {
     check(zip != nil && Shell.run(["/usr/bin/ditto", "-x", "-k", zip!.path, out.path]).status == 0, "the zip")
     let log = (try? String(contentsOf: out.appendingPathComponent("p/dsport.log"), encoding: .utf8)) ?? "", conf = (try? String(contentsOf: out.appendingPathComponent("p/launcher.conf"), encoding: .utf8)) ?? ""
     check(log.contains("mount ~/Games/app0") && conf == "GAME=~/Games\n" && !log.contains(me), "no names in the zip: \(log)\(conf)")
+}
+
+// MetalFX's drawn size.
+do {
+    var s = LaunchSettings(text: "PICTURE=metalfx\nMETALFX_SCALE=83\n")
+    check(s.scale == 85 && s.environment["DS_RENDER_SIZE"] == "1632x918" && s.environment["DS_UPSCALE_OUT"] == "1920x1080", "85 %: \(s.environment)")
+    for p in stride(from: 50, through: 100, by: 5) {
+        s.scale = p
+        check(s.drawn.width * 100 == 1920 * p && s.drawn.height * 100 == 1080 * p && s.drawn.width % 2 == 0 && s.drawn.height % 2 == 0, "\(p) %")
+    }
+    check(LaunchSettings(text: "METALFX_SCALE=7").scale == 50 && LaunchSettings(text: "METALFX_SCALE=x").scale == 70 && LaunchSettings(text: "METALFX_SCALE=900").scale == 100, "limits")
+    s.picture = .native
+    check(s.environment["DS_RENDER_SIZE"] == "1920x1080" && s.environment["DS_MFX"] == nil, "native keeps its size")
 }
 
 // Updates: versions, the choice of a release, the checks of a download.

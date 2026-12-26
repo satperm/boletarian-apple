@@ -29,6 +29,7 @@ static NSMutableSet<NSString *> *pending;
 static os_unfair_lock pending_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic long loaded, made, failed;
 
+#define popen(c, m) (vkm_tools_there() ? popen(c, m) : NULL) //~
 static BOOL ml_on(void) {
     static dispatch_once_t once;
     static BOOL on;
@@ -194,6 +195,17 @@ id<MTLLibrary> vkm_metallib_build(id<MTLDevice> dev, NSString *src, NSString *na
     return lib;
 }
 
+// (A player's Mac has no compiler to run: the library compiled in the process gives its own bytes, libkeep.m.) //~
+void vkm_metallib_keep(id<MTLLibrary> lib, NSString *name) { //~
+    if (!name || !ml_on() || metal_path) return; //~
+    NSString *out = [[lib_dir stringByAppendingPathComponent:name] stringByAppendingString:@".metallib"]; //~
+    BOOL ok = vkm_library_write(lib, out); //~
+    if (ok) keep_new(out); //~
+    long k = ok ? ++made : ++failed; //~
+    if (!ok && failed <= 8) vkm_log("vkmtl: a library not kept (%s)", name.UTF8String); //~
+    if (ok && (k == 1 || k % 1000 == 0)) vkm_log("vkmtl: %ld libraries kept in the metallib store (%ld failed)", k, (long)failed); //~
+} //~
+//~
 void vkm_metallib_make(NSString *src, NSString *name, char *const *flags) {
     if (!name || !ml_on() || !metal_path) return;
     os_unfair_lock_lock(&pending_lock);

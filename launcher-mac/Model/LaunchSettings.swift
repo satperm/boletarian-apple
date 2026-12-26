@@ -19,6 +19,13 @@ struct LaunchSettings: Equatable {
     var gameDir: URL?
     var fullscreen = true
     var picture = Picture.native
+    /// MetalFX: the drawn height and width in % of the output's, in steps of 5.
+    var scale = Self.defaultScale
+    static let scales = 50...100, scaleStep = 5, defaultScale = 70
+    static let output = (width: 1920, height: 1080)
+    /// The drawn size: every step of 5 % of 1920x1080 is whole and even.
+    var drawn: (width: Int, height: Int) { picture == .native ? Self.output : (Self.output.width * scale / 100, Self.output.height * scale / 100) }
+    static func step(_ v: Int) -> Int { min(scales.upperBound, max(scales.lowerBound, (v + scaleStep / 2) / scaleStep * scaleStep)) }
     var frameInterpolation = false
     var cap = FrameCap.game
     var metalHUD = false
@@ -46,6 +53,7 @@ struct LaunchSettings: Equatable {
             case "GAME": gameDir = value.isEmpty ? nil : URL(fileURLWithPath: value)
             case "FULLSCREEN": fullscreen = on
             case "PICTURE": picture = Picture(rawValue: value) ?? .native
+            case "METALFX_SCALE": scale = Int(value).map(Self.step) ?? Self.defaultScale
             case "FRAME_INTERPOLATION": frameInterpolation = on
             case "FRAME_CAP": cap = FrameCap(rawValue: value) ?? .game
             case "METAL_HUD": metalHUD = on
@@ -65,7 +73,7 @@ struct LaunchSettings: Equatable {
 
     var text: String {
         func b(_ v: Bool) -> String { v ? "1" : "0" }
-        return ([Self.header, "GAME=\(gameDir?.path ?? "")", "FULLSCREEN=\(b(fullscreen))", "PICTURE=\(picture.rawValue)",
+        return ([Self.header, "GAME=\(gameDir?.path ?? "")", "FULLSCREEN=\(b(fullscreen))", "PICTURE=\(picture.rawValue)", "METALFX_SCALE=\(scale)",
                  "FRAME_INTERPOLATION=\(b(frameInterpolation))", "FRAME_CAP=\(cap.rawValue)", "METAL_HUD=\(b(metalHUD))",
                  "VIBRATION=\(b(vibration))", "WAVE_HAPTICS=\(b(waveHaptics))", "BACK_UP_SAVES=\(b(backUpSaves))",
                  "SHOW_LAUNCHER=\(b(showLauncher))", "LOOK_FOR_UPDATES=\(b(lookForUpdates))"] + others).joined(separator: "\n") + "\n"
@@ -90,7 +98,7 @@ struct LaunchSettings: Equatable {
         case .native:
             e["DS_RENDER_SIZE"] = "1920x1080"; e["DS_UPSCALER"] = "off"
         case .metalfx:
-            e["DS_RENDER_SIZE"] = "1280x720"; e["DS_UPSCALE_OUT"] = "1920x1080"; e["DS_UPSCALER"] = "fsr"; e["DS_MFX"] = "1"
+            e["DS_RENDER_SIZE"] = "\(drawn.width)x\(drawn.height)"; e["DS_UPSCALE_OUT"] = "\(Self.output.width)x\(Self.output.height)"; e["DS_UPSCALER"] = "fsr"; e["DS_MFX"] = "1"
         }
         if frameInterpolation { e["DS_FRAMEGEN"] = "1" }
         if cap == .thirty { e["DS_FRAME_CAP"] = "30" }
@@ -104,7 +112,7 @@ struct LaunchSettings: Equatable {
 
     /// For reports: without the game's folder.
     var summary: [String] {
-        var s = [picture == .native ? "native 1920x1080" : "MetalFX 1280x720 to 1920x1080"]
+        var s = [picture == .native ? "native 1920x1080" : "MetalFX \(scale)%, \(drawn.width)x\(drawn.height) to 1920x1080"]
         s.append("frame interpolation " + (frameInterpolation ? "on" : "off"))
         if cap == .thirty { s.append("30 FPS at most") }
         s.append(fullscreen ? "full screen" : "window")

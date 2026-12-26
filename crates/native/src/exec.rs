@@ -1997,6 +1997,19 @@ fn cp_join_on() -> bool {
     ab(&AB_CP_JOIN, || std::env::var("DS_NATIVE_CP_JOIN").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_LEAD=0|1` (macOS, on; in blocks of one run `DS_NATIVE_AB=lead`): the front of a frame reaches the GPU early. The
+/// walk hands a submission on in smaller parts, a long pass goes to a GPU that runs dry before its end, and small pieces are
+/// not submitted by themselves while the title has handed over more.
+pub fn lead() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DS_NATIVE_LEAD").ok().as_deref() != Some("0")) && crate::gpu::phase_of("lead") != Some(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// A switch's state (`AB_*`), from the environment the first time.
 pub fn ab(v: &std::sync::atomic::AtomicU8, env: impl Fn() -> bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2440,6 +2453,8 @@ impl RecWorker {
                 };
                 while let Ok(m) = crate::gpu::hot_recv(&wrx) {
                     let _pool = ArPool::new();
+                    #[cfg(target_os = "macos")]
+                    vkmtl::sublog_note(b'r', match &m { RecMsg::Job(..) => 1, RecMsg::List(..) => 2, RecMsg::Batch(..) => 3, RecMsg::End(..) => 4, _ => 5 }, match &m { RecMsg::List(l, _) => l.len() as u64, _ => 0 });
                     match m {
                         RecMsg::Job(id, b, guard) => {
                             let r = (|| -> Result<Vec<vk::CommandBuffer>, String> {
@@ -5110,7 +5125,7 @@ impl Exec {
     fn flush_lane(&mut self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         if self.cb.is_some() || !self.segs.is_empty() {
-            vkmtl::sublog_note(b'l', self.value + 1, 0);
+            vkmtl::sublog_note(b'l', self.value + 1, std::panic::Location::caller().line() as u64);
         }
         if self.cb.is_some() || !self.segs.is_empty() {
             cut_note(std::panic::Location::caller());

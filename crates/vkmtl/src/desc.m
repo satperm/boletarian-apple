@@ -706,6 +706,7 @@ id<MTLLibrary> vkm_library(VkmDevice *d, NSString *src) {
     id<MTLLibrary> lib = [d.compiler newLibraryWithDescriptor:ld error:&e];
     if (!lib) vkm_log("vkmtl: MSL compile: %s", e.localizedDescription.UTF8String);
     else lib.label = name, vkm_metallib_make(src, name, flag_sets[mode][fn]);
+    if (lib) vkm_metallib_keep(lib, name); //~
     return lib;
 }
 

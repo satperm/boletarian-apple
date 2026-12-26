@@ -4944,6 +4944,11 @@ static ENQUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub(crate) static SEND_BLOCKED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether the title has handed over submissions after the one being walked.
+pub fn more_handed() -> bool {
+    walk_thread() && ENQUEUED.load(std::sync::atomic::Ordering::Acquire) > CUR_SEQ.load(std::sync::atomic::Ordering::Acquire) + 1
+}
+
 /// The submissions handed to the walk's thread so far (0 where the title's own threads walk
 /// them), and the one it walks now (counted from 0): frame generation pairs each of the walk's
 /// flips with the title's submit of its frame by them (`framegen::note_submit`).

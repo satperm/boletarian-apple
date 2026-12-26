@@ -323,10 +323,20 @@ struct LauncherView: View {
                     Picker(selection: $model.settings.picture) {
                         ForEach(Picture.allCases) { Text($0.label).tag($0) }
                     } label: {
-                        label("Picture", model.settings.picture == .native ? "Every pixel drawn: the sharpest, the most GPU work." : "Drawn at 720p and rebuilt at 1080p by Apple's MetalFX.")
+                        label("Picture", model.settings.picture == .native ? "Every pixel drawn: the sharpest, the most GPU work." : "Drawn smaller and rebuilt at 1080p by Apple's MetalFX.")
                     }
                     .pickerStyle(.segmented)
                     if model.settings.picture == .metalfx {
+                        LabeledContent {
+                            HStack(spacing: 8) {
+                                Slider(value: Binding(get: { Double(model.settings.scale) }, set: { model.settings.scale = LaunchSettings.step(Int($0.rounded())) }),
+                                       in: Double(LaunchSettings.scales.lowerBound)...Double(LaunchSettings.scales.upperBound), step: Double(LaunchSettings.scaleStep))
+                                    .labelsHidden().frame(width: 150).accessibilityLabel("Drawn size")
+                                Text("\(model.settings.scale)%").monospacedDigit().frame(width: 42, alignment: .trailing)
+                            }
+                        } label: {
+                            label("Drawn size", "\(model.settings.drawn.width) x \(model.settings.drawn.height)" + (model.settings.scale == 100 ? ": MetalFX smooths edges only." : "."))
+                        }
                         caption("MetalFX is worth it when the graphics chip is the limit (the benchmark says so). On fast Macs it adds little.")
                     }
                 } header: { title("Resolution", "arrow.up.left.and.arrow.down.right") }

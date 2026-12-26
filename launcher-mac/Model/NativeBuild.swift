@@ -95,7 +95,7 @@ enum NativeBuild {
 enum Shaders {
     /// The preparation is for one translator, driver and set of switches: `dsport --translation-fingerprint` prints them as
     /// prepared.txt has them.
-    static let keys = ["device", "driver", "translation"]
+    static let keys = ["device", "driver", "translation", "pairs"]
 
     static func fields(_ text: String) -> [String: String] {
         var d: [String: String] = [:]
@@ -132,10 +132,15 @@ enum Shaders {
         }
     }
 
-    /// Stores a preparation cut short left behind: not whole, made again.
-    static func dropUnfinished(_ shaders: URL) {
-        for k in ["archive.new", "metallib.new"] {
-            try? FileManager.default.removeItem(at: shaders.appendingPathComponent("vkmtl/\(k)"))
+    /// What a preparation cut short left behind: the pipelines it had written go to the others, for the next one to find (an
+    /// archive has its name only once it is whole). The libraries beside them are links to the store's own.
+    static func keepUnfinished(_ shaders: URL) {
+        let fm = FileManager.default, v = shaders.appendingPathComponent("vkmtl")
+        let new = v.appendingPathComponent("archive.new"), now = v.appendingPathComponent("archive")
+        try? fm.createDirectory(at: now, withIntermediateDirectories: true)
+        for f in (try? fm.contentsOfDirectory(at: new, includingPropertiesForKeys: nil)) ?? [] where f.pathExtension == "mtl4archive" {
+            try? fm.moveItem(at: f, to: now.appendingPathComponent(f.lastPathComponent))
         }
+        for k in ["archive.new", "metallib.new"] { try? fm.removeItem(at: v.appendingPathComponent(k)) }
     }
 }

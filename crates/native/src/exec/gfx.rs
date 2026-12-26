@@ -1355,7 +1355,28 @@ impl Exec {
             self.need_full();
         }
         self.stats.draws += 1;
+        // (After the draw is in: what it holds of the rings goes with this submission.)
+        #[cfg(target_os = "macos")]
+        self.feed_gpu()?;
         Ok(())
+    }
+
+    /// A long pass goes to the GPU in parts while the GPU has next to nothing left to do (`FEED`): it used to go whole, and
+    /// at the start of a frame of the Nexus the GPU stood idle for 1.8 ms of 18.5 until the depth pass had been listed and
+    /// recorded to its end.
+    #[cfg(target_os = "macos")]
+    fn feed_gpu(&mut self) -> Result<(), String> {
+        let every = feed();
+        if every == 0 || !self.defer || self.lane != 0 || self.batch.as_ref().is_none_or(|b| b.draws.len() < every || b.draws.len() % every != 0) {
+            return Ok(());
+        }
+        // SAFETY: the executor's own timeline.
+        let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        if done.saturating_add(1) < self.value {
+            return Ok(());
+        }
+        vkmtl::sublog_note(b'f', self.value + 1, every as u64);
+        self.flush()
     }
 
     /// A draw recorded at once in a rendering instance of its own (`draw`): conditional ones, the
@@ -1579,6 +1600,14 @@ unsafe extern "C" {
     fn vkm_pass_writes(cb: vk::CommandBuffer);
     fn vkm_inst_cull(cb: vk::CommandBuffer, depth: vk::ImageView, jobs: *const u64, caps: *const u32, n: u32);
     fn vkm_inst_cull_ready(dev: vk::Device) -> i32;
+}
+
+/// `DS_NATIVE_FEED=<draws>`: after how many draws a pass may go to a GPU that runs dry (`Exec::feed_gpu`; 100, 0: never), with `lead`.
+#[cfg(target_os = "macos")]
+fn feed() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("DS_NATIVE_FEED").ok().and_then(|v| v.parse().ok()).unwrap_or(100));
+    if super::lead() { n } else { 0 }
 }
 
 #[cfg(target_os = "macos")]
