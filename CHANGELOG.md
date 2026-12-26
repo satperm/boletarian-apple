@@ -2,6 +2,14 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.5
+
+- Shaders prepared by 0.1.1 could lack some of the game's effects, on Macs without Apple's developer tools above all: when Apple's
+  compiler fell over one program, the ones beside it were left out, and the preparation still counted as done. On an M5 Pro 37 of
+  10,691 were missing, and the game stopped for 26 seconds when the Phalanx died, while two of them were compiled. 0.1.2 mended the
+  preparation itself but did not ask for it again. The launcher now does, once: what is there is kept and only what is
+  missing is compiled (20 seconds when nothing is).
+
 ## 0.1.4
 
 - Macs with 24 GB: far fewer long frames while moving through a level. The port read every texture in sight whole twice a second to

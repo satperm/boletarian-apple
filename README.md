@@ -35,7 +35,7 @@ Boletarian Apple is an unofficial macOS port of the PS5 version of Demon's Souls
 - **The graphics half.** The renderer's Vulkan calls go straight to Metal 4 through a layer written for this game. There
   is no MoltenVK, and the game's shaders are compiled ahead from its files.
 
-**Status: 0.1.4, an early release.** Every level loads and runs without errors in automated tours, and the game is being
+**Status: 0.1.5, an early release.** Every level loads and runs without errors in automated tours, and the game is being
 played from the start on two Macs (M3 Max with 36 GB, M5 Pro with 24 GB). A full playthrough has not been done yet.
 
 <table>

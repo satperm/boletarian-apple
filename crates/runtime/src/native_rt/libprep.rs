@@ -350,8 +350,11 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
 
 /// The form of the pipelines made ahead (`pairprep`), in `prepared.txt` beside the key: shaders
 /// prepared before it (0.1.0 made none for a new player) ask for another preparation, which
-/// finds the programs made and makes only the pipelines.
-const PAIRS: u32 = 1;
+/// finds the programs made and makes only the pipelines. 2: 0.1.1 left out the programs beside one
+/// Apple's compiler fell over (37 on an M5 Pro; the Phalanx's death then stopped the game for 26 s
+/// while two of its effects compiled, 2026-12-26) and marked itself done; made once more, only
+/// what is missing is compiled.
+const PAIRS: u32 = 2;
 
 /// The launcher's check for the native renderer (`--translation-fingerprint`): the device, its
 /// driver, the preparation's key and its pipelines' form, as `prepared.txt` names them.
