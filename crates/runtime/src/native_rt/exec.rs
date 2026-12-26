@@ -1402,8 +1402,14 @@ const PRESSURE_MEMORY_MIB: u64 = 4096;
 /// any of them: on a 16 GB PC with 3 GB of video memory free, 900,000 pages went in 27 minutes
 /// and came back, 60% of them within 4 s, 89% within 30 s, each unbind and bind 0.25-1 ms of a
 /// stalled GPU there: NATIVE-FINDINGS.md 2026-12-16.)
+/// On macOS the mirror's pages are the title's own memory, wired for the GPU while bound: on a Mac
+/// with less than 32 GB every 60 flips after 600; for a minute after the GPU was refused memory every 15 after 60.
 fn mirror_rounds() -> (u64, u64) {
-    if !VRAM_PRESSURE.load(Ordering::Relaxed) {
+    if ::native::gpu::refused_within(60e3) {
+        (15, 60)
+    } else if !VRAM_PRESSURE.load(Ordering::Relaxed) && ::native::gpu::small_mac() {
+        (60, 600)
+    } else if !VRAM_PRESSURE.load(Ordering::Relaxed) {
         (300, 1800)
     } else if VRAM_COMMIT_ONLY.load(Ordering::Relaxed) {
         (120, 600)
@@ -2295,6 +2301,17 @@ const LEAD_OPS: usize = 64;
 /// The title has handed over work the executor has not been given yet (as of the last part it took): what is recorded
 /// goes with it.
 static MORE_COMES: AtomicBool = AtomicBool::new(false);
+
+/// The items sent at the last early flush (`Lister::flush_dry`).
+static DRY_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_NATIVE_LEAD_KEEP=<n>` (4), with `lead`: small work is held back for more to come only while the GPU has this many
+/// submissions left. With 1 the recording of a long part began too late at 4-1: the GPU idle 2.3 ms a frame, 58.5 -> 52.8 FPS;
+/// with 4 none of it, and the Nexus gained more (0.931 of the frame time, was 0.949). 6 makes too many submissions (2026-12-26).
+fn lead_keep() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_NATIVE_LEAD_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
 
 fn stream_ops() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
@@ -17909,12 +17926,23 @@ impl Run {
                     // the last 120 and 1200 flips, or since the start: what a smaller heap would keep
                     // resident.)
                     if ::native::gpu::ALIAS.load(Ordering::Relaxed) {
+                        // (And the same by the guest's addresses: what the heaps would hold were neighbours in the
+                        // guest's memory neighbours in them.)
                         let mut near: [[HashSet<u32>; 5]; 3] = Default::default();
+                        let mut byg: [[HashSet<u64>; 3]; 2] = Default::default();
                         for g in self.k.sync().ex.mirror.bound_pages() {
                             let last = t.get(g as usize).map_or(0, |e| e.load(Ordering::Relaxed)) as u64;
                             let p = ::native::gpu::alias_place(SPAN_BASE + (g << TOUCH_SHIFT));
                             if p == 0 {
                                 continue;
+                            }
+                            for (k, s) in byg[1].iter_mut().enumerate() {
+                                s.insert(g >> (4 + k));
+                            }
+                            if last != 0 && last + 600 >= now {
+                                for (k, s) in byg[0].iter_mut().enumerate() {
+                                    s.insert(g >> (4 + k));
+                                }
                             }
                             for (k, s) in near[2].iter_mut().enumerate() {
                                 s.insert((p - 1) >> (5 + k));
@@ -17928,6 +17956,8 @@ impl Run {
                             }
                         }
                         let mib = near.map(|w| { let mut k = 1; w.map(|s| { k *= 2; s.len() * k }) });
+                        let byg = byg.map(|w| { let mut k = 0; w.map(|s| { k = if k == 0 { 1 } else { k * 2 }; s.len() * k }) });
+                        crate::info!("native exec: the same by the guest's addresses, pieces of 1, 2, 4 MiB: touched in the last 600 flips {:?} MiB, bound {:?}; committed by the title in pieces of 1, 2, 4 MiB, and by blocks {:?}", byg[0], byg[1], ::native::gpu::alias_pieces());
                         crate::info!("native exec: the shared heaps by pieces of 2, 4, 8, 16, 32 MiB: with a page touched in the last 120 flips {:?} MiB, 1200 flips {:?}, bound {:?}", mib[0], mib[1], mib[2]);
                     }
                     let m = |k: u64| (k << TOUCH_SHIFT) >> 20;
@@ -22165,7 +22195,7 @@ impl Run {
                     // proposed for giving back, `mirror_rounds`, and those proposed before unbound
                     // a few runs a flip, `Exec::mirror_drain`.)
                     if mirror_trim_on() {
-                        let runs = if VRAM_PRESSURE_HARD.load(Ordering::Relaxed) && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed) {
+                        let runs = if ::native::gpu::refused_within(10e3) || VRAM_PRESSURE_HARD.load(Ordering::Relaxed) && !VRAM_COMMIT_ONLY.load(Ordering::Relaxed) {
                             64
                         } else if VRAM_PRESSURE.load(Ordering::Relaxed) {
                             16
@@ -23596,7 +23626,18 @@ impl Lister {
     /// Whether a submission's end held (`join_ends`) is to go now: held 1 ms, or fewer than two
     /// submissions left for the GPU before it.
     fn late_due(&self) -> bool {
-        self.late.is_some_and(|t| t.elapsed() > Duration::from_millis(1)) || (self.ex.backlog() < 2 && !MORE_COMES.load(Ordering::Relaxed))
+        self.late.is_some_and(|t| t.elapsed() > Duration::from_millis(1)) || {
+            let left = self.ex.backlog();
+            left < 2 && !MORE_COMES.load(Ordering::Relaxed) || ::native::exec::lead() && left < lead_keep()
+        }
+    }
+
+    /// What is recorded submitted although more comes (`MORE_COMES`), if the GPU has little left to do (`lead_keep`).
+    fn flush_dry(&mut self, sent: u64) {
+        if self.ex.backlog() < lead_keep() {
+            self.flush_ends();
+            DRY_SENT.store(sent, Ordering::Relaxed);
+        }
     }
 
     /// The end held submitted, its effects with it.
@@ -28356,6 +28397,7 @@ fn run(rx: Receiver<Msg>) {
     let mut check: Option<Box<CheckReq>> = None;
     // (A stall said: every queue with work blocked 300 ms or more, reported once until a step runs.)
     let mut stall_said = false;
+    let mut part_since = Instant::now();
     let mut holds_since: Option<(Instant, u64)> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)
@@ -28409,7 +28451,8 @@ fn run(rx: Receiver<Msg>) {
                     }
                     crate::info!("native exec: Texture Detail's Automatic: {} (the video memory budget {} MiB at the start; textures held without their top level now: {})", if less { "Reduced" } else { "Full" }, b >> 20, ::native::exec::tex_less());
                 }
-                let hard = commit_short || ticks <= refused_until && refused_seen > 0;
+                // (macOS: the GPU refused memory for a submission: unused textures given back for 10 s.)
+                let hard = commit_short || ticks <= refused_until && refused_seen > 0 || ::native::gpu::refused_within(10e3);
                 // (On above `pressure_vram_pct` of the budget, off below `vram_target_pct`: on and
                 // off at one line it changed 50 times in a walk, run -013029.)
                 let was_hot = VRAM_PRESSURE.load(Ordering::Relaxed);
@@ -28642,6 +28685,11 @@ fn run(rx: Receiver<Msg>) {
         // millisecond without the next part all goes, as ever.)
         let part = idle && r.partial && check.is_none();
         if part {
+            let sent = r.k.pushed;
+            if lead_keep() > 0 && sent != r.flushed_at && sent != DRY_SENT.load(Ordering::Relaxed) {
+                r.k.go(move |l| l.flush_dry(sent));
+                r.k.pushed = sent;
+            }
             r.k.hand();
         } else if idle {
             if let Some(c) = check.take() {
@@ -28720,7 +28768,7 @@ fn run(rx: Receiver<Msg>) {
         let tw = Instant::now();
         let got = match ::native::gpu::hot_look(&rx) {
             Some(m) => Ok(m),
-            None => rx.recv_timeout(Duration::from_millis(if idle && !part { 20 } else { 1 })),
+            None => rx.recv_timeout(if part && lead_keep() > 0 { Duration::from_micros(150) } else { Duration::from_millis(if idle { 20 } else { 1 }) }),
         };
         if idle {
             r.stats.idle += tw.elapsed();
@@ -28728,7 +28776,10 @@ fn run(rx: Receiver<Msg>) {
             r.stats.blocked += tw.elapsed();
         }
         r.publish();
-        if part && matches!(got, Err(RecvTimeoutError::Timeout)) {
+        if !matches!(got, Err(RecvTimeoutError::Timeout)) {
+            part_since = Instant::now();
+        }
+        if part && matches!(got, Err(RecvTimeoutError::Timeout)) && part_since.elapsed() >= Duration::from_millis(1) {
             r.partial = false;
             MORE_COMES.store(false, Ordering::Relaxed);
         }

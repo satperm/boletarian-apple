@@ -1,5 +1,6 @@
 // Submissions, semaphores and fences on shared events, sparse binding.
 #import "cmd.h"
+#include <sys/sysctl.h>
 
 @implementation VkmSemaphore
 @end
@@ -195,9 +196,32 @@ static void gather(id<MTL4CommandQueue> q, VkmCmd *c, NSMutableArray<id<MTL4Comm
     [cbs addObject:c.cb];
 }
 
+double vkm_refused_ms(void);
+
 // The halt breaker (as WinMac's): 3 failed submissions within 15 s mean a GPU that faults or
 // times out again and again, which stalls WindowServer for everyone; the process logs it and quits
 // (exit 70) rather than going on. `VKM_HALT=0` off.
+static void (*fatal_cb)(const char *);
+void vkm_set_fatal(void (*f)(const char *)) { fatal_cb = f; }
+
+// The system's own word on memory: 1 normal, 2 short, 4 critical.
+static int pressure(void) {
+    int l = 0;
+    size_t n = sizeof l;
+    sysctlbyname("kern.memorystatus_vm_pressure_level", &l, &n, NULL, 0);
+    return l;
+}
+
+// The game ends here, its reason written for the player (the runtime's crash.txt, which the launcher shows).
+static void end_game(BOOL memory) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (fatal_cb) fatal_cb(memory ? "this Mac ran out of memory for the graphics. Close other programs, or restart the Mac, and play again"
+                                      : "the graphics chip stopped taking the game's work. Please report it");
+        fflush(NULL);
+        _exit(70);
+    });
+}
+
 static void halt_note(void) {
     static int on = -1;
     if (on < 0) on = !(getenv("VKM_HALT") && !strcmp(getenv("VKM_HALT"), "0"));
@@ -209,10 +233,67 @@ static void halt_note(void) {
     at[i % 3] = now;
     if (i < 2 || now - at[(i + 1) % 3] > 15000 || atomic_exchange(&tripped, 1)) return;
     vkm_log("vkmtl: halt: %d failed GPU submissions, the last 3 within 15 s: quitting (VKM_HALT=0 keeps going)", i + 1);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        fflush(NULL);
-        _exit(70);
-    });
+    // (Under memory pressure a submission can also hang for seconds, and the system then ignores all that
+    // follow: no word of memory in the errors, 12 GiB held by another program, 2026-12-26.)
+    end_game(pressure() >= 2 || (vkm_refused_ms() >= 0 && vkm_refused_ms() < 60000));
+}
+
+// Whether a submission failed for want of memory: Metal wraps the queue's own error in one or more.
+static BOOL out_of_memory(NSError *e, int deep) {
+    if (!e || deep > 4) return NO;
+    if ([e.domain isEqualToString:MTL4CommandQueueErrorDomain] && e.code == MTL4CommandQueueErrorOutOfMemory) return YES;
+    for (NSError *u in e.underlyingErrors)
+        if (out_of_memory(u, deep + 1)) return YES;
+    return NO;
+}
+
+// The GPU refused memory: not a fault or a hang, so the breaker above has no say. The system had
+// too little left to wire what the submission needs (a 24 GB Mac 40 minutes into play, 2026-12-26: five
+// refusals in 4.5 s, frames drawn between them, and the breaker ended the game). The executor gives
+// memory back at once (`vkm_refused_ms`); only refusals for 20 s on end, none further than 3 s from
+// the one before, end the game, with the reason written for the player.
+// (`VKM_FAKE_OOM=<s>`, test: refusals told of from that second on, for `VKM_FAKE_OOM_FOR` s, 5 by default.)
+static _Atomic double oom_last, oom_first;
+static atomic_ullong oom_n;
+double vkm_refused_ms(void) { double t = atomic_load(&oom_last); return t > 0 ? vkm_now_ms() - t : -1; }
+uint64_t vkm_refused_count(void) { return atomic_load(&oom_n); }
+
+static void oom_note(void) {
+    static atomic_int tripped;
+    double now = vkm_now_ms(), last = atomic_exchange(&oom_last, now);
+    unsigned long long n = atomic_fetch_add(&oom_n, 1) + 1;
+    if (last <= 0 || now - last > 3000) atomic_store(&oom_first, now);
+    double on = now - atomic_load(&oom_first);
+    if (n <= 5 || n % 100 == 0) vkm_log("vkmtl: the GPU had no memory for a submission (%llu so far): the memory it has not used lately is given back", n);
+    if (on < 20000 || atomic_exchange(&tripped, 1)) return;
+    vkm_log("vkmtl: halt: no memory for the GPU for %.0f s on end: quitting", on / 1000);
+    end_game(YES);
+}
+
+// A submission's error on the GPU: logged, the first few, and told apart. (Every submission has this: one of
+// the presenting's without it failed unseen, and only those the system ignored after it were logged.)
+void vkm_submission_failed(NSError *e, const char *what) {
+    static atomic_int n;
+    if (atomic_fetch_add(&n, 1) < 10) vkm_log("vkmtl: %s failed on the GPU (memory pressure %d): %s", what, pressure(), e.description.UTF8String);
+    if (out_of_memory(e, 0)) oom_note();
+    else halt_note();
+}
+MTL4CommitOptions *vkm_commit_options(const char *what) {
+    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { if (fb.error) vkm_submission_failed(fb.error, what); }];
+    return o;
+}
+
+static void fake_oom(void) {
+    static double at = -1, len;
+    static double t0;
+    if (at < 0) {
+        at = getenv("VKM_FAKE_OOM") ? atof(getenv("VKM_FAKE_OOM")) * 1000 : 0;
+        len = getenv("VKM_FAKE_OOM_FOR") ? atof(getenv("VKM_FAKE_OOM_FOR")) * 1000 : 5000;
+        t0 = vkm_now_ms();
+    }
+    double t = vkm_now_ms() - t0;
+    if (at > 0 && t > at && t < at + len) oom_note();
 }
 
 extern _Atomic int vkm_phase; // (cmd.m)
@@ -231,9 +312,8 @@ static void commit(id<MTL4CommandQueue> q, NSMutableArray<id<MTL4CommandBuffer>>
         fprintf(sl, "C\t%p\t%lu\t%llu\t%.4f\t%d\n", q, (unsigned long)cbs.count, sub, host_ms(), vkm_phase);
     }
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
-        static atomic_int n;
-        if (fb.error && atomic_fetch_add(&n, 1) < 10) vkm_log("vkmtl: a submission failed on the GPU: %s", fb.error.description.UTF8String);
-        if (fb.error) halt_note();
+        if (fb.error) vkm_submission_failed(fb.error, "a submission");
+        fake_oom();
         if (sl) fprintf(sl, "F\t%llu\t%.4f\t%.4f\t%.4f\n", sub, fb.GPUStartTime * 1e3, fb.GPUEndTime * 1e3, host_ms());
         if (prof) vkm_prof_resolve(prof);
     }];

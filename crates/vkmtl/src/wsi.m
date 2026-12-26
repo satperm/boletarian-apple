@@ -357,7 +357,7 @@ static void *show_loop(void *x) {
                 [cb endCommandBuffer];
                 [show.q waitForEvent:show.ready value:it.n];
                 [show.q waitForDrawable:dr];
-                [show.q commit:&cb count:1];
+                [show.q commit:&cb count:1 options:vkm_commit_options("a shown picture's copy")];
                 [show.q signalDrawable:dr];
                 [show.q signalEvent:show.shown value:k];
                 [dr addPresentedHandler:^(id<MTLDrawable> d) { note_shown(d.presentedTime); }];
@@ -557,6 +557,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_QueuePresentKHR(VkQueue qh, const VkPresentIn
                 double from = CACurrentMediaTime();
                 MTL4CommitOptions *co = [MTL4CommitOptions new];
                 [co addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                    if (fb.error) vkm_submission_failed(fb.error, "a present's copies");
                     double l = fb.GPUEndTime - from;
                     if (l <= 0 || l > 0.1) return;
                     pthread_mutex_lock(&bm);
@@ -564,7 +565,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_QueuePresentKHR(VkQueue qh, const VkPresentIn
                     pthread_mutex_unlock(&bm);
                 }];
                 [q commit:list count:1 options:co];
-            } else [q commit:list count:1];
+            } else [q commit:list count:1 options:vkm_commit_options("a present's copy")];
             if (dr0) [q signalDrawable:dr0];
             double at = CACurrentMediaTime();
             if (slot >= 0) {

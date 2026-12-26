@@ -415,6 +415,14 @@ final class LauncherModel: ObservableObject {
         end(status: 0, message: nil)
     }
 
+    /// The newest benchmark's report again (BOLETARIAN_SHOW=report, tests).
+    func openNewestBenchmark() {
+        guard let f = layout.newestBenchmark()?.appendingPathComponent("report.json"), let d = try? Data(contentsOf: f),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let run = o["run"],
+              let r = (try? JSONSerialization.data(withJSONObject: run)).flatMap(BenchmarkRun.read) else { return }
+        benchmarkReport = BenchmarkReport(run: r, system: .current(appVersion: appVersion), display: nil, power: nil, settings: settings.summary, cap: 60)
+    }
+
     func shareBenchmark(_ r: BenchmarkReport) {
         let name = "benchmark-" + ISO8601DateFormatter().string(from: r.date).filter { $0 != ":" && $0 != "-" }
         let zip = try? ReportBundle.write(name: name, texts: ["report.txt": r.text, "report.json": r.json], copies: [], layout: layout)

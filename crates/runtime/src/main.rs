@@ -3406,6 +3406,8 @@ This happens when other software takes that range. Restart the PC and try again.
     // (vkmtl's lines, its pipeline times and failures, in this log: they went to stderr; before the preparation, which makes pipelines too.)
     #[cfg(target_os = "macos")]
     ::native::gpu::set_vk_log(|s| crate::info!("{s}"));
+    #[cfg(target_os = "macos")]
+    ::native::gpu::set_vk_fatal(fatal_report);
     // (vkmtl's MSL kept across runs, beside the translations and pipelines, `vkmtl/src/cache.m`.)
     #[cfg(target_os = "macos")]
     ::native::gpu::set_vk_cache_dir(&native_rt::native_cache().join("vkmtl"));

@@ -48,7 +48,7 @@ fn main() {
     b.define("VKM_TEXT_SRC", format!("{h:#x}ull").as_str());
     b.compile("vkmtl");
     println!("cargo:rustc-link-lib=compression");
-    for f in ["Metal", "MetalFX", "Foundation", "QuartzCore"] {
+    for f in ["Metal", "MetalFX", "Foundation", "QuartzCore", "IOKit"] {
         println!("cargo:rustc-link-lib=framework={f}");
     }
 }

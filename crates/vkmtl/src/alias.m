@@ -16,6 +16,21 @@ extern kern_return_t mach_vm_remap(vm_map_t, mach_vm_address_t *, mach_vm_size_t
 #define BLOCK 65536ull        // the placement sparse page
 #define HPAGE 16384ull        // the host's page
 
+// A Mac with less than 32 GB (`VKM_SMALL=1`: as if, `=0`: not). The GPU's memory is wired there out of so
+// little that a 24 GB one refused the GPU after 40 minutes of play (2026-12-26): of 11 GB of heaps wired
+// the GPU had touched 4.6 GB in the last two seconds. So: smaller heaps, each let go of on its own, and the pages the GPU
+// leaves alone given back sooner (the runtime's `mirror_rounds`).
+#define SMALL_HEAP_MB 2
+BOOL vkm_small_mac(void) {
+    static int small = -1;
+    if (small < 0) {
+        const char *v = getenv("VKM_SMALL");
+        small = v ? strcmp(v, "0") != 0 : [NSProcessInfo processInfo].physicalMemory < 32ull << 30;
+        if (small) vkm_log("vkmtl: a Mac with little memory: shared heaps of %d MiB", SMALL_HEAP_MB);
+    }
+    return small;
+}
+
 static uint64_t win_lo, win_hi, mirror_base;
 static uint32_t hb = 64;      // blocks a heap: 4 MiB (`VKM_ALIAS_HEAP_MB`)
 static uint32_t *slot_of;     // a block's place: heap * hb + block in it + 1; 0: none
@@ -158,6 +173,7 @@ void vkm_alias_window(uint64_t lo, uint64_t hi, uint64_t base) {
     from = calloc((hi - lo) / BLOCK, sizeof *from);
     late_heaps = [NSMutableArray new];
     heaps = [NSMutableArray new], views = [NSMutableArray new], in_set = [NSMutableIndexSet new], leaving = [NSMutableIndexSet new];
+    if (vkm_small_mac()) hb = 16 * SMALL_HEAP_MB;
     const char *mb = getenv("VKM_ALIAS_HEAP_MB");
     if (mb && atoi(mb) > 0) hb = (uint32_t)MIN(atoi(mb), 1024) * 16;
     start_s = now_s();
@@ -355,6 +371,19 @@ void vkm_alias_stats(uint64_t out[9]) {
     os_unfair_lock_lock(&lock);
     out[0] = n_blocks, out[1] = n_failed, out[2] = heaps.count, out[3] = in_set.count, out[4] = n_late, out[5] = n_live, out[6] = n_taken, out[7] = n_left, out[8] = n_spared;
     os_unfair_lock_unlock(&lock);
+}
+
+// The title's committed memory by the guest's addresses, in pieces of 1, 2 and 4 MiB: the MiB of pieces with
+// anything committed, and of blocks committed.
+void vkm_alias_pieces(uint32_t out[4]) {
+    uint64_t n = win_hi ? (win_hi - win_lo) / BLOCK : 0, last[3] = {UINT64_MAX, UINT64_MAX, UINT64_MAX}, c[4] = {0};
+    for (uint64_t b = 0; b < n; b++) {
+        if (!live[b]) continue;
+        c[3]++;
+        for (int k = 0; k < 3; k++)
+            if (last[k] != b >> (4 + k)) last[k] = b >> (4 + k), c[k] += 16ull << k;
+    }
+    for (int i = 0; i < 4; i++) out[i] = (uint32_t)(c[i] >> 4);
 }
 
 // About how many bytes with memory lie in heaps outside the residency set: the system's to pack or swap

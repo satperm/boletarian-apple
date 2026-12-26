@@ -1,5 +1,7 @@
 // Instance, the one physical device (the system's Metal 4 GPU) and the device with its queues.
 #import "vkm.h"
+#import <AppKit/AppKit.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <mach/mach.h>
 #include <stdarg.h>
 #include <sys/sysctl.h>
@@ -627,6 +629,16 @@ static void vkm_activity(void) {
     if (token || (getenv("VKM_ACTIVITY") && !strcmp(getenv("VKM_ACTIVITY"), "0"))) return;
     token = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical | NSActivityIdleDisplaySleepDisabled reason:@"game"];
     vkm_log("vkmtl: the process's activity begun (latency critical, the display kept awake)");
+    // (Told every 30 s that somebody is there while the game is the program in front: with no key pressed macOS began its work for
+    // an idle Mac beside it, photos looked through and files indexed at 100 % of a core each. Not measured how much this holds off.)
+    static dispatch_source_t t;
+    t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(t, DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(t, ^{
+        static IOPMAssertionID there;
+        if ([NSRunningApplication currentApplication].active) IOPMAssertionDeclareUserActivity(CFSTR("a game is being played"), kIOPMUserActiveLocal, &there);
+    });
+    dispatch_resume(t);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {

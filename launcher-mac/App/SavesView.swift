@@ -38,7 +38,7 @@ struct SavesView: View {
                 .disabled(!store.hasSaves)
             }
             Table(backups, selection: $selection) {
-                TableColumn("Backup") { b in Text(b.name).help(b.url.path) }
+                TableColumn("Backup") { b in Text(b.name).help((b.url.path as NSString).abbreviatingWithTildeInPath) }
                 TableColumn("Date") { b in Text(b.date.formatted(date: .abbreviated, time: .shortened)) }.width(160)
                 TableColumn("Size") { b in Text(bytes(b.bytes)) }.width(70)
             }

@@ -2,6 +2,19 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.2
+
+- Macs with 24 GB: the game could close after 40 minutes or so, when macOS had no memory left for the graphics chip. The
+  game now holds about 2 GB less for the graphics chip there, and gives more back at once when macOS runs short instead of
+  closing. If there is no memory left at all, the launcher says so.
+- Steadier frame rate in light places: a frame that comes a little late no longer costs its whole delay. Valley of
+  Defilement 5-2 on an M3 Max: 56.1 -> 59.8 FPS.
+- 0.1.1 made some places slower: Shrine of Storms 4-1 lost about 10 % of its frame rate on an M3 Max. Put right (52.8 -> 58 FPS
+  there), and the Nexus gains more than it did: 55 FPS with 0.1.0, 59 now.
+- The launcher in the game's look. Its background and logo come from your own game folder; the app still carries no artwork.
+  Folders are shown as `~/…`, without your user name.
+- Preparing the shaders: when Apple's compiler falls over a program, the ones beside it are tried again instead of being left out.
+
 ## 0.1.1
 
 - A new player's shaders are now prepared whole. 0.1.0 made the programs ahead but not the pipelines that join them, so the

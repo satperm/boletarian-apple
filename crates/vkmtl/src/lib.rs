@@ -13,6 +13,10 @@ unsafe extern "C" {
     fn vkm_prepare_library(device: u64, code: *const u32, words: usize, flags: u32) -> std::ffi::c_int;
     fn vkm_set_log(f: Option<extern "C" fn(*const std::ffi::c_char)>);
     fn vkm_set_cache_dir(dir: *const std::ffi::c_char, tag: *const std::ffi::c_char);
+    fn vkm_set_fatal(f: Option<extern "C" fn(*const std::ffi::c_char)>);
+    fn vkm_refused_ms() -> f64;
+    fn vkm_small_mac() -> bool;
+    fn vkm_refused_count() -> u64;
     fn vkm_save_caches();
     fn vkm_end(ms: u32);
     fn vkm_set_pipe_barriers(on: std::ffi::c_int);
@@ -26,6 +30,7 @@ unsafe extern "C" {
     fn vkm_alias_has(g: u64) -> bool;
     fn vkm_alias_stats(out: *mut u64);
     fn vkm_alias_place(g: u64) -> u32;
+    fn vkm_alias_pieces(out: *mut u32);
     fn vkm_alias_census(out: *mut [u32; 5]);
     fn vkm_alias_story(g: u64, slot: *mut u64, came: *mut f64, gone: *mut f64, before: *mut u64, pages: *mut u32) -> bool;
 }
@@ -66,6 +71,14 @@ pub fn alias_stats() -> [u64; 9] {
     o
 }
 
+/// The title's committed memory by the guest's addresses: MiB of the pieces of 1, 2 and 4 MiB with
+/// anything committed, and of the blocks committed.
+pub fn alias_pieces() -> [u32; 4] {
+    let mut o = [0; 4];
+    unsafe { vkm_alias_pieces(o.as_mut_ptr()) };
+    o
+}
+
 /// The place (64 KiB) of the block at `g` in the shared heaps, from 1 on; 0: none.
 pub fn alias_place(g: u64) -> u32 {
     unsafe { vkm_alias_place(g) }
@@ -95,6 +108,31 @@ extern "C" fn log_line(s: *const std::ffi::c_char) {
 /// Where vkmtl's lines go (stderr until set).
 pub fn set_log(f: fn(&str)) {
     let _ = LOG.set(f);
+}
+
+static FATAL: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+extern "C" fn fatal_line(s: *const std::ffi::c_char) {
+    if let Some(f) = FATAL.get() {
+        f(&unsafe { std::ffi::CStr::from_ptr(s) }.to_string_lossy());
+    }
+}
+
+/// Who writes down why the game ends, when the layer ends it (`sync.m`'s `oom_note`).
+pub fn set_fatal(f: fn(&str)) {
+    let _ = FATAL.set(f);
+    unsafe { vkm_set_fatal(Some(fatal_line)) };
+}
+
+/// A Mac with less than 32 GB (`alias.m`).
+pub fn small_mac() -> bool {
+    unsafe { vkm_small_mac() }
+}
+
+/// The submissions the GPU had no memory for so far, and the ms since the last (None: none yet).
+pub fn refused() -> (u64, Option<f64>) {
+    let ms = unsafe { vkm_refused_ms() };
+    (unsafe { vkm_refused_count() }, (ms >= 0.0).then_some(ms))
 }
 
 /// The pipeline archive written now (the session's end).

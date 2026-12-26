@@ -487,6 +487,18 @@ fn stopped() -> bool {
     PROGRESS.stop.load(Ordering::Relaxed)
 }
 
+/// The jobs that failed beside others, each once more and alone (`prepare_compute`).
+fn once_more(what: &str, again: &Mutex<Vec<usize>>, job: &dyn Fn(usize, bool)) {
+    let mut v = std::mem::take(&mut *again.lock().unwrap_or_else(|e| e.into_inner()));
+    if v.is_empty() {
+        return;
+    }
+    v.sort_unstable();
+    let t = Instant::now();
+    v.iter().for_each(|&i| job(i, true));
+    crate::info!("native prepare: {} {what} that failed made once more, one at a time, in {:.1} s", v.len(), t.elapsed().as_secs_f64());
+}
+
 /// Runs `job` for each of `n` jobs (the biggest first) on `threads` workers, taken by memory
 /// (`Gate`; `size`: a job's program words), the progress every 10 s through `line`.
 fn on_workers(n: usize, threads: usize, size: &(dyn Fn(usize) -> usize + Sync), line: &(dyn Fn(usize, f64) -> String + Sync), job: &(dyn Fn(usize) + Sync)) {
@@ -695,7 +707,10 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
             crate::info!("native prepare: the executable's compute program {:016x}: group {:?}, RSRC2 {:#x}, wave64 {}", ::native::shaderlib::hash_words(&p.words), p.local, p.rsrc2, p.wave64);
         }
     }
-    on_workers(progs.len(), threads, &|i| progs[i].words.len(), &line, &|i| {
+    // (Metal's compiler works in a process of its own, and a program it falls over takes the programs beside it down
+    // with it: 16 of an M5 Pro's lost at once, 2026-12-26. What fails is tried once more at the end, one at a time.)
+    let again: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let job = |i: usize, last: bool| {
         let p = &progs[i];
         let mut k = base;
         k.words(&p.words);
@@ -741,6 +756,7 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
                     sl.truncate(16);
                 }
             }
+            Err(_) if !last => again.lock().unwrap_or_else(|e| e.into_inner()).push(i),
             Err(e) => {
                 failed.fetch_add(1, Ordering::Relaxed);
                 let mut fl = fails.lock().unwrap_or_else(|e| e.into_inner());
@@ -749,7 +765,9 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
                 }
             }
         }
-    });
+    };
+    on_workers(progs.len(), threads, &|i| progs[i].words.len(), &line, &|i| job(i, false));
+    once_more("compute programs", &again, &job);
     store.flush();
     let (st, co, re, _) = store.counts();
     crate::info!("native prepare: the executable's own compute programs made: {}, {} of them with a dynamic form", EXE_DYN[0].load(Ordering::Relaxed), EXE_DYN[1].load(Ordering::Relaxed));
@@ -1002,7 +1020,8 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
         let (st, co, re, _) = store.counts();
         format!("{begun} of {} graphics libraries begun in {secs:.0} s: {} noted done before, {} built, {} failed ({} of Metal's libraries kept already, {} made; all kinds so far: {st} from the store, {co} compiled, {re} refused)", jobs.len(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed), lib_kept.load(Ordering::Relaxed), lib_made.load(Ordering::Relaxed))
     };
-    on_workers(jobs.len(), threads, &|j| stages[jobs[j].0].words.len(), &line, &|j| {
+    let again: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let job = |j: usize, last: bool| {
         let (i, k) = jobs[j];
         let s = &stages[i];
         let mut mk = base;
@@ -1084,6 +1103,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
                 store.put('p', mk, &id.to_le_bytes());
                 note(id);
             }
+            Err(_) if !last => again.lock().unwrap_or_else(|e| e.into_inner()).push(j),
             Err(e) => {
                 failed.fetch_add(1, Ordering::Relaxed);
                 let mut fl = fails.lock().unwrap_or_else(|e| e.into_inner());
@@ -1092,7 +1112,9 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
                 }
             }
         }
-    });
+    };
+    on_workers(jobs.len(), threads, &|j| stages[jobs[j].0].words.len(), &line, &|j| job(j, false));
+    once_more("graphics libraries", &again, &job);
     store.flush();
     if libs.is_none() {
         crate::info!("native prepare: graphics: {} stage libraries in vkmtl's store already, {} made", lib_kept.load(Ordering::Relaxed), lib_made.load(Ordering::Relaxed));

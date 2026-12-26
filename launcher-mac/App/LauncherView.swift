@@ -6,10 +6,11 @@ import AppKit
 import SwiftUI
 
 struct LauncherView: View {
-    static let size = CGSize(width: 880, height: 660)
+    static let size = CGSize(width: 940, height: 724)
 
     @ObservedObject var model: LauncherModel
     @ObservedObject private var updates: UpdateModel
+    @StateObject private var art = GameArt()
 
     enum Page: Hashable { case general, graphics }
     @State private var page: Page
@@ -32,23 +33,27 @@ struct LauncherView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .disabled(model.busy)
             .onChange(of: model.settings) { model.save() }
-            Divider()
             statusRow
+            GoldRule().padding(.horizontal, 20).padding(.top, 10)
             footer
         }
         .frame(width: LauncherView.size.width, height: LauncherView.size.height)
+        .background { Backdrop(image: art.backdrop) }
+        .soulsLook()
+        .onAppear { art.load(model.settings.gameDir) }
+        .onChange(of: model.settings.gameDir) { art.load(model.settings.gameDir) }
         .sheet(isPresented: $model.showingCrashReport) {
-            if let report = model.crashReport { CrashReportView(report: report, model: model) }
+            if let report = model.crashReport { CrashReportView(report: report, model: model).soulsSheet() }
         }
         // (A second .sheet on the same view would never show: SwiftUI presents one per view.)
-        .background { Color.clear.sheet(isPresented: $model.showingSaves) { SavesView(model: model) } }
-        .background { Color.clear.sheet(isPresented: $model.showingControls) { ControlsView(model: model) } }
-        .background { Color.clear.sheet(isPresented: $model.showingProblem) { ProblemView(model: model) } }
-        .background { Color.clear.sheet(isPresented: $updates.showing) { UpdateView(model: updates, busy: model.busy) } }
+        .background { Color.clear.sheet(isPresented: $model.showingSaves) { SavesView(model: model).soulsSheet() } }
+        .background { Color.clear.sheet(isPresented: $model.showingControls) { ControlsView(model: model).soulsSheet() } }
+        .background { Color.clear.sheet(isPresented: $model.showingProblem) { ProblemView(model: model).soulsSheet() } }
+        .background { Color.clear.sheet(isPresented: $updates.showing) { UpdateView(model: updates, busy: model.busy).soulsSheet() } }
         .onAppear { updates.checkQuietly(enabled: model.settings.lookForUpdates) }
         .background {
             Color.clear.sheet(isPresented: Binding(get: { model.benchmarkReport != nil }, set: { if !$0 { model.benchmarkReport = nil } })) {
-                if let r = model.benchmarkReport { BenchmarkView(report: r, model: model) }
+                if let r = model.benchmarkReport { BenchmarkView(report: r, model: model).soulsSheet() }
             }
         }
     }
@@ -56,22 +61,28 @@ struct LauncherView: View {
     // MARK: Header: title, version, the native code's state
 
     private var header: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: 14) {
-                Image(nsImage: model.gameIcon ?? NSApp.applicationIconImage)
-                    .resizable()
-                    .frame(width: 68, height: 68)
-                    .shadow(color: .black.opacity(0.25), radius: 6, y: 3)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Demon's Souls").font(.system(size: 22, weight: .bold))
+        VStack(spacing: 6) {
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let logo = art.logo {
+                        Image(nsImage: logo).resizable().interpolation(.high).scaledToFit().frame(height: 84)
+                            .shadow(color: .black.opacity(0.8), radius: 8, y: 2)
+                            .accessibilityLabel("Demon's Souls")
+                    } else {
+                        HStack(spacing: 14) {
+                            Image(nsImage: model.gameIcon ?? NSApp.applicationIconImage).resizable().frame(width: 68, height: 68)
+                            Text("Demon's Souls").font(Souls.serif(32))
+                        }
+                        .frame(height: 84)
+                    }
                     HStack(spacing: 8) {
                         Button { NSApp.sendAction(#selector(AppDelegate.showAbout(_:)), to: NSApp.delegate, from: nil) } label: {
-                            Text("\(Layout.name) \(model.appVersion)").font(.callout).foregroundStyle(.secondary)
+                            Text("\(Layout.name) \(model.appVersion)").font(Souls.serif(12.5, .regular)).foregroundStyle(.white.opacity(0.85)).shadow(color: .black, radius: 3)
                         }
                         .buttonStyle(.plain).help("About \(Layout.name)")
                         if case .available(let u) = updates.state {
                             Button { updates.showing = true } label: { Label("Update to \(u.version)", systemImage: "arrow.down.circle.fill") }
-                                .controlSize(.small).buttonStyle(.borderedProminent)
+                                .controlSize(.small).buttonStyle(SoulsButton(prominent: true))
                         }
                     }
                 }
@@ -79,23 +90,11 @@ struct LauncherView: View {
                 nativeBadge
             }
             // Not a TabView: SwiftUI loops when switching its tabs back.
-            Picker("", selection: $page) {
-                Label("General", systemImage: "gearshape").tag(Page.general)
-                Label("Graphics and performance", systemImage: "sparkles.tv").tag(Page.graphics)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.large)
-            .fixedSize()
+            SoulsTabs(items: [(.general, "General"), (.graphics, "Graphics and Performance")], selection: $page)
         }
         .padding(.horizontal, 24)
         .padding(.top, 34)   // under the traffic lights (full-size content view)
-        .padding(.bottom, 12)
-        .background {
-            LinearGradient(colors: [Color(red: 0.62, green: 0.50, blue: 0.28).opacity(0.24),
-                                    Color(red: 0.25, green: 0.32, blue: 0.45).opacity(0.14), .clear],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
-        }
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder private var nativeBadge: some View {
@@ -110,7 +109,7 @@ struct LauncherView: View {
                         }
                     }
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .glassCapsule(tint: .accentColor)
+                    .glassCapsule(tint: Souls.gold)
                 }
             } else {
                 switch model.native {
@@ -241,7 +240,7 @@ struct LauncherView: View {
     }
 
     /// A section title with a symbol, as in System Settings.
-    private func title(_ text: String, _ symbol: String) -> some View { Label(text, systemImage: symbol).font(.headline) }
+    private func title(_ text: String, _ symbol: String) -> some View { Label(text, systemImage: symbol).font(Souls.serif(14.5)).foregroundStyle(Souls.gold) }
 
     /// A row label with a one-line explanation under it.
     private func label(_ text: String, _ subtitle: String) -> some View {
@@ -252,7 +251,7 @@ struct LauncherView: View {
     }
 
     private var general: some View {
-        HStack(alignment: .top, spacing: 0) {
+        HStack(alignment: .top, spacing: 14) {
             Form {
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
@@ -262,7 +261,8 @@ struct LauncherView: View {
                             if model.checking { ProgressView().controlSize(.small) }
                             Button("Choose…", action: model.chooseGameFolder)
                         }
-                        let path = model.settings.gameDir?.path ?? "Not chosen"
+                        // (`~/…`: a picture of this window goes into reports, the user's name should not.)
+                        let path = model.settings.gameDir.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "Not chosen"
                         Text(path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                             .lineLimit(1).truncationMode(.middle).help(path)
                         if let problem = model.gameProblem {
@@ -285,7 +285,7 @@ struct LauncherView: View {
                     .disabled(!model.settings.vibration)
                 } header: { title("Controller", "gamecontroller") }
             }
-            .formStyle(.grouped)
+            .formStyle(.grouped).soulsPanel()
             Form {
                 Section {
                     Picker(selection: $model.settings.fullscreen) {
@@ -312,12 +312,13 @@ struct LauncherView: View {
                     caption("Found a bug? Note the place and the time, then Report a Problem.")
                 }
             }
-            .formStyle(.grouped)
+            .formStyle(.grouped).soulsPanel()
         }
+        .padding(.horizontal, 20)
     }
 
     private var graphics: some View {
-        HStack(alignment: .top, spacing: 0) {
+        HStack(alignment: .top, spacing: 14) {
             Form {
                 Section {
                     Picker(selection: $model.settings.picture) {
@@ -357,7 +358,7 @@ struct LauncherView: View {
                     }
                 } header: { title("Benchmark", "gauge.with.dots.needle.67percent") }
             }
-            .formStyle(.grouped)
+            .formStyle(.grouped).soulsPanel()
             Form {
                 Section {
                     Toggle(isOn: $model.settings.frameInterpolation) {
@@ -377,8 +378,9 @@ struct LauncherView: View {
                     label("The game's own modes", "In the game: Settings, Graphics Mode. Performance is what this port is tuned for; Cinematic runs at 30 FPS.")
                 } header: { title("In the game", "slider.horizontal.3") }
             }
-            .formStyle(.grouped)
+            .formStyle(.grouped).soulsPanel()
         }
+        .padding(.horizontal, 20)
     }
 }
 
@@ -491,9 +493,11 @@ private struct CrashReportView: View {
     }
 }
 
-// MARK: Liquid Glass
+// MARK: The parts' styles
 extension View {
-    func glassCapsule(tint: Color) -> some View { glassEffect(.regular.tint(tint.opacity(0.18)), in: .capsule) }
-    func toolButton() -> some View { buttonStyle(.glass) }
-    func prominentButton() -> some View { buttonStyle(.glassProminent) }
+    func glassCapsule(tint: Color) -> some View {
+        background { Capsule().fill(Souls.ink.opacity(0.72)) }.overlay { Capsule().strokeBorder(tint.opacity(0.55), lineWidth: 1) }
+    }
+    func toolButton() -> some View { buttonStyle(SoulsButton()) }
+    func prominentButton() -> some View { buttonStyle(SoulsButton(prominent: true)) }
 }

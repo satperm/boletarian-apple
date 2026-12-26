@@ -166,6 +166,19 @@ pub fn flip_time(n: u64) -> Option<Instant> {
 static FLIP_CV: Condvar = Condvar::new();
 static VBLANK_CV: Condvar = Condvar::new();
 
+/// How far flips off the grid may lag behind the limit's line and still catch up with it (`DS_FLIP_CATCH_UP=<us>`,
+/// 0: not at all; `DS_NATIVE_AB=catch`: on and off in turn). 3 ms: as many frames as with 8, and shown more evenly (3-26 of 600
+/// not two refreshes long at 2-1 and 5-2, against 3-83).
+fn catch_up() -> Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("DS_FLIP_CATCH_UP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if cfg!(target_os = "macos") { 3000 } else { 0 }));
+    #[cfg(target_os = "macos")]
+    if ::native::gpu::phase_of("catch") == Some(false) {
+        return Duration::ZERO;
+    }
+    Duration::from_micros(us)
+}
+
 fn vblank_thread() {
     crate::log::set_thread_name("vblank");
     // (`DS_SIM_HANG_AT=<s>`, a test: this thread stops that long after it began, no flip from
@@ -430,8 +443,13 @@ fn vblank_thread() {
                 }
                 // The flip's own time: the tick's on a grid; off it the next place on the
                 // limit's line while the frame is on time (within a millisecond), else now.
+                // (macOS: a late frame's lateness, up to `catch_up`, is made up for by the frames after it that
+                // are ready sooner. Every frame a little late moved the line for good, and the light
+                // places ran at 54-55 with the GPU at 65-75 %, 2026-12-26.)
                 last_flip = if grid {
                     tick_at
+                } else if !pace.is_zero() && !catch_up().is_zero() {
+                    (last_flip + pace).max(now.checked_sub(catch_up().min(pace / 2)).unwrap_or(now))
                 } else if !pace.is_zero() && now.saturating_duration_since(last_flip + pace) < Duration::from_millis(1) {
                     last_flip + pace
                 } else {

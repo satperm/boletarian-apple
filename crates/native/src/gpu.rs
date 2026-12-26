@@ -1991,6 +1991,31 @@ pub fn set_vk_log(f: fn(&str)) {
     vkmtl::set_log(f);
 }
 
+/// Who writes down why the game ends when the GPU has no memory left for it.
+#[cfg(target_os = "macos")]
+pub fn set_vk_fatal(f: fn(&str)) {
+    vkmtl::set_fatal(f);
+}
+
+/// Whether the GPU was refused memory in the last `ms` (macOS: a submission failed for want of it).
+pub fn refused_within(ms: f64) -> bool {
+    #[cfg(target_os = "macos")]
+    return vkmtl::refused().1.is_some_and(|a| a < ms);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ms;
+        false
+    }
+}
+
+/// A Mac with less than 32 GB.
+pub fn small_mac() -> bool {
+    #[cfg(target_os = "macos")]
+    return vkmtl::small_mac();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// The folder of vkmtl's MSL kept across runs (its `cache.m`).
 #[cfg(target_os = "macos")]
 pub fn set_vk_cache_dir(dir: &std::path::Path) {
@@ -2245,6 +2270,14 @@ pub fn alias_census() -> [[u32; 5]; 3] {
     return vkmtl::alias_census();
     #[cfg(not(target_os = "macos"))]
     [[0; 5]; 3]
+}
+
+/// The title's committed memory by address pieces (`vkmtl::alias_pieces`).
+pub fn alias_pieces() -> [u32; 4] {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_pieces();
+    #[cfg(not(target_os = "macos"))]
+    [0; 4]
 }
 
 /// `alias.m`'s counts: blocks (64 KiB) given a place, refused, heaps (32 MiB) made, resident, blocks

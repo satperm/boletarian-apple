@@ -89,16 +89,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.isMovableByWindowBackground = true
-            w.contentView = NSHostingView(rootView: LauncherView(model: model))
+            // (BOLETARIAN_SHOW=graphics|saves|controls|problem|report, tests: that page or sheet at once.)
+            let show = ProcessInfo.processInfo.environment["BOLETARIAN_SHOW"]
+            w.contentView = NSHostingView(rootView: LauncherView(model: model, page: show == "graphics" ? .graphics : .general))
             w.isReleasedWhenClosed = false
             w.center()
             window = w
+            if let show { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.showForTest(show) } }
         }
         if activate {
             window?.makeKeyAndOrderFront(nil)
             NSApp.activate()
         } else {
             window?.orderBack(nil)
+        }
+    }
+
+    private func showForTest(_ what: String) {
+        switch what {
+        case "saves": model.showingSaves = true
+        case "controls": model.showingControls = true
+        case "problem": model.showingProblem = true
+        case "report": model.openNewestBenchmark()
+        default: break
+        }
+        // (BOLETARIAN_SNAP=<png>: the front window's or sheet's picture there, drawn by itself, and the end.)
+        guard let file = ProcessInfo.processInfo.environment["BOLETARIAN_SNAP"] else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            if let v = (self?.window?.attachedSheet ?? self?.window)?.contentView, let r = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                v.cacheDisplay(in: v.bounds, to: r)
+                try? r.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: file))
+            }
+            exit(0)
         }
     }
 

@@ -393,9 +393,7 @@ static int mfx_eval(VkmCmd *c, const VkmMfxEval *e) {
             [(id<MTL4FXTemporalScaler>)scaler encodeToCommandBuffer:own];
             [own endCommandBuffer];
             id<MTL4CommandBuffer> list[1] = {own};
-            MTL4CommitOptions *co = [MTL4CommitOptions new];
-            [co addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { if (fb.error) vkm_log("vkmtl: MetalFX's own queue: %s", fb.error.localizedDescription.UTF8String); }];
-            [q6 commit:list count:1 options:co];
+            [q6 commit:list count:1 options:vkm_commit_options("MetalFX's own queue's work")];
         } else if (mode == 5) { // a test: its own command buffer on queue 3, committed at once (unordered)
             static id<MTL4CommandAllocator> al;
             if (!al) al = [d.dev newCommandAllocator];
@@ -406,7 +404,7 @@ static int mfx_eval(VkmCmd *c, const VkmMfxEval *e) {
             [(id<MTL4FXTemporalScaler>)scaler encodeToCommandBuffer:own];
             [own endCommandBuffer];
             id<MTL4CommandBuffer> list[1] = {own};
-            [d.queues[3].q commit:list count:1];
+            [d.queues[3].q commit:list count:1 options:vkm_commit_options("an upscale")];
         } else if (mode != 2) [(id<MTL4FXTemporalScaler>)scaler encodeToCommandBuffer:c.cb]; // 2: everything but the scaler (a test)
         // (The commands after it: the next encoder opens after every earlier one of the queue.)
         c->qpend = YES;
