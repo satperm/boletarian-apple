@@ -58,6 +58,21 @@ pub fn on() -> bool {
     STORE.get().is_some()
 }
 
+/// A kept program's file: the header, then its code.
+fn program_file(kind: u8, exe: bool, user_sgprs: u16, words: &[u32]) -> Vec<u8> {
+    let head = [MAGIC, kind as u32 | (exe as u32) << 8, user_sgprs as u32, words.len() as u32];
+    head.iter().chain(words).flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// A program of the library kept as `note_program` does, but written before this returns: the
+/// preparation reads it back at once.
+pub(super) fn keep_program(id: u64, kind: u8, exe: bool, user_sgprs: u16, words: &[u32]) {
+    let Some(s) = STORE.get() else { return };
+    if s.progs.lock().insert(id) {
+        write_program(id, &program_file(kind, exe, user_sgprs, words));
+    }
+}
+
 /// A program met by the walk, kept unless it already is (`shadow::program`): its code as read.
 /// (`exe`: kept as bit 8 of the kind's word, for the record: a kept program read back is told
 /// the executable's by its hash, `shadow::exe_hashes`, as play tells it.)
@@ -66,10 +81,7 @@ pub(super) fn note_program(id: u64, kind: u8, exe: bool, user_sgprs: u16, words:
     if !s.progs.lock().insert(id) {
         return;
     }
-    let mut w: Vec<u32> = Vec::with_capacity(words.len() + 4);
-    w.extend_from_slice(&[MAGIC, kind as u32 | (exe as u32) << 8, user_sgprs as u32, words.len() as u32]);
-    w.extend_from_slice(words);
-    let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let b = program_file(kind, exe, user_sgprs, words);
     // (Written on a thread of its own, below normal priority: a file a program at the walk's first
     // sight of it, every program for a new player, kept the walk's thread waiting for the disk.)
     static TX: OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<(u64, Vec<u8>)>>>> = OnceLock::new();

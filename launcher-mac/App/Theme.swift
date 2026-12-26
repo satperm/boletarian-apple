@@ -25,8 +25,9 @@ final class GameArt: ObservableObject {
         guard game != folder else { return }
         folder = game
         backdrop = nil; logo = nil
-        guard let dir = game?.appendingPathComponent("sce_sys") else { return }
+        guard let game else { return }
         Task.detached(priority: .userInitiated) {
+            let dir = GameArtFolder.find(game)
             let art = Self.read(dir, ["pic0.png", "pic1.png"], 2560).map { NSImage(cgImage: $0, size: .zero) }
             let logo = Self.read(dir, ["pic2.png"], 2560).flatMap(Self.trimmed).map { NSImage(cgImage: $0, size: .zero) }
             await MainActor.run {

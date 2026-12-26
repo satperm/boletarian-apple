@@ -55,3 +55,14 @@ struct Layout {
         return names.filter { $0.first?.isNumber == true && $0.contains("-") }.sorted().last.map { folder.appendingPathComponent($0) }
     }
 }
+
+/// Where the game keeps its own pictures: `sce_sys` of the folder the player chose, or of a folder in it (`app0` as a rule;
+/// the game itself takes either, and with the outer one chosen the launcher had no picture until 2026-12-26).
+enum GameArtFolder {
+    static func find(_ game: URL) -> URL {
+        let fm = FileManager.default, own = game.appendingPathComponent("sce_sys")
+        if fm.fileExists(atPath: own.path) { return own }
+        let inner = ((try? fm.contentsOfDirectory(at: game, includingPropertiesForKeys: nil)) ?? []).sorted { $0.path < $1.path }
+        return inner.map { $0.appendingPathComponent("sce_sys") }.first { fm.fileExists(atPath: $0.path) } ?? own
+    }
+}

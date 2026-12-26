@@ -2,6 +2,18 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.6
+
+- Macs with 24 GB: memory held for the graphics chip no longer grows through a session. Every page of the game's memory that the
+  chip had once written stayed reserved for it, 2.5 GB of them after 45 minutes on an M5 Pro; its memory was then full, and
+  the frame rate fell from 58 to 10-20 FPS for a minute and a half. Such pages are now given back after ten seconds without use,
+  like the others.
+- The preparation also builds 11,092 more variants of the compute shaders, those the game is known to ask for. A new player's
+  first session made about 1,600 of them during play, at a lower frame rate until each was ready (55 FPS in the benchmark on an M3 Max,
+  58 with them made). About two and a half minutes more, once; the launcher asks for it after the update. The list that ships
+  with the port holds only hashes and settings, nothing of the game's.
+- The launcher shows the game's picture also when the folder chosen is the one around `app0`.
+
 ## 0.1.5
 
 - Shaders prepared by 0.1.1 could lack some of the game's effects, on Macs without Apple's developer tools above all: when Apple's

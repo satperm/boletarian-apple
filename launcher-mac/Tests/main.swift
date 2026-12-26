@@ -282,5 +282,14 @@ do {
     check(l.newestSession()?.lastPathComponent == "20261226-090909", "the newest session")
 }
 
+// The game's pictures: in the folder chosen, in `app0` in it, and none.
+do {
+    write("x", "art/inner/app0/sce_sys/pic0.png"); write("x", "art/inner/notes/readme.txt"); write("x", "art/none/readme.txt")
+    let at = { (p: String) in GameArtFolder.find(tmp.appendingPathComponent(p)).path }
+    check(at("art/inner").hasSuffix("art/inner/app0/sce_sys"), "the outer folder: \(at("art/inner"))")
+    check(at("art/inner/app0").hasSuffix("art/inner/app0/sce_sys"), "app0 itself: \(at("art/inner/app0"))")
+    check(at("art/none").hasSuffix("art/none/sce_sys"), "none: \(at("art/none"))")
+}
+
 if failures > 0 { print("\(failures) failed"); exit(1) }
 print("PASS")

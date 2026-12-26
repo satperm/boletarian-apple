@@ -233,7 +233,7 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     // about a tenth of a cold preparation.)
     // (On the Macs of 2026-12-26 compute took 570-620 s, graphics 350-470 s, the pairs about 60 s.)
     let (w_cs, w_gfx, w_kept, w_pairs) = match (do_cs, do_gfx, do_kept, do_pairs) {
-        (true, true, true, true) => (560, 340, 30, 70),
+        (true, true, true, true) => (505, 310, 120, 65),
         (true, true, true, false) => (600, 370, 30, 0),
         (true, true, false, true) => (570, 360, 0, 70),
         (true, true, false, false) => (610, 390, 0, 0),
@@ -241,7 +241,12 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     };
     if do_cs {
         PROGRESS.cur_w.store(w_cs, Ordering::Relaxed);
-        let forms = prepare_compute(&f, &store, base, part, threads, library(&bundles));
+        let progs = library(&bundles);
+        // (Before the programs are given away: `prepare_kept` builds what this keeps.)
+        if do_kept {
+            keep_known(&progs);
+        }
+        let forms = prepare_compute(&f, &store, base, part, threads, progs);
         if !stopped() {
             check(&forms);
             PROGRESS.part_done();
@@ -353,8 +358,8 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
 /// finds the programs made and makes only the pipelines. 2: 0.1.1 left out the programs beside one
 /// Apple's compiler fell over (37 on an M5 Pro; the Phalanx's death then stopped the game for 26 s
 /// while two of its effects compiled, 2026-12-26) and marked itself done; made once more, only
-/// what is missing is compiled.
-const PAIRS: u32 = 2;
+/// what is missing is compiled. 3: the compute variants known from play (`keep_known`).
+const PAIRS: u32 = 3;
 
 /// The launcher's check for the native renderer (`--translation-fingerprint`): the device, its
 /// driver, the preparation's key and its pipelines' form, as `prepared.txt` names them.
@@ -948,6 +953,29 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
 /// (`exec::vs_spec_of`, `ps_spec_of`: general classes, the vertex stage in waves of 64 with depth
 /// clamping, as every kept draw but a few); then the check against the kept graphics variants
 /// (`check_gfx`).
+/// The compute variants that play is known to ask for (`compute-variants.txt`: a program's identity, its group, RSRC2
+/// and the classes of its images, as `prep::encode` writes them; no code of the game's), kept as if this player's own
+/// play had met them, with their programs from the player's own library. Without them a new player's first session
+/// made about 1,600 of them beside play, on the programs' general forms meanwhile: 55 FPS in the benchmark against 58
+/// with them made (M3 Max, 2026-12-26).
+fn keep_known(progs: &[LibCs]) {
+    const KNOWN: &str = include_str!("compute-variants.txt");
+    let by_id: HashMap<u64, &LibCs> = progs.iter().filter_map(|p| Some((ident(0, p.user_sgprs, &p.words)?, p))).collect();
+    let (mut kept, mut unknown) = (0, 0);
+    for l in KNOWN.lines() {
+        let Some(v) = super::prep::decode(l) else { continue };
+        let super::prep::Variant::Cs { prog, .. } = &v else { continue };
+        let Some(p) = by_id.get(prog) else {
+            unknown += 1;
+            continue;
+        };
+        super::prep::keep_program(*prog, 0, p.exe, p.user_sgprs, &p.words);
+        super::prep::note(&v);
+        kept += 1;
+    }
+    crate::info!("native prepare: {kept} compute variants known from play kept for this library, {unknown} of programs it does not have");
+}
+
 /// The pipeline variants play made and kept (`prep::variants`, built at every game's start on the
 /// prebuild workers beside play's own work): built here too, as that start builds them
 /// (`exec::build_prepared`), so their records are in the store before play, also after a driver

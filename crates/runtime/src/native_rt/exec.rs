@@ -15963,10 +15963,23 @@ struct LStats {
     first_read_started: bool,
 }
 
+/// `DS_NATIVE_HOLD_SHARED=1` (for comparison): the pages of shared memory the GPU wrote kept bound, as until 2026-12-26.
+fn hold_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_HOLD_SHARED").ok().as_deref() == Some("1"))
+}
+
 /// Whether the mirror's block `g` (of `per` pages) holds GPU results guest memory does not hold
 /// yet (`Run::gpu_busy`; the lister's mirror trim, `Lister::mirror_trim`).
+/// Never one of the memory shared with the guest (`gpu::aliased`): the GPU's results are in guest memory as they are
+/// written, and the notes of them, cleared at the copies back, are never cleared there. (Until 2026-12-26 every page the
+/// GPU had once written stayed bound, so wired: 0.6 GB of them after two minutes of play and 2.5 GB after 45, 8.9 GB of
+/// heaps held for 4.1 GB in use, and a 24 GB Mac went from 58 to 10 FPS when its memory was full.)
 fn busy_pages(gd: &Pages, dg: &Pages, dd: &Pages, pu: &Pages, g: u64, per: u64) -> bool {
     let p0 = (SPAN_BASE >> 12) + g * per;
+    if !hold_shared() && ::native::gpu::aliased(p0 << 12, per << 12) {
+        return false;
+    }
     gd.overlaps(p0, p0 + per) || dg.overlaps(p0, p0 + per) || dd.overlaps(p0, p0 + per) || pu.overlaps(p0, p0 + per)
 }
 
