@@ -9,6 +9,7 @@
 #include <mach/mach.h>
 #include <sys/mman.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
 
 extern kern_return_t mach_vm_remap(vm_map_t, mach_vm_address_t *, mach_vm_size_t, mach_vm_offset_t, int, vm_map_t, mach_vm_address_t, boolean_t, vm_prot_t *, vm_prot_t *, vm_inherit_t);
@@ -156,6 +157,52 @@ static uint32_t take_dead(uint32_t *was) {
     return 0;
 }
 
+// Places zeroed before they are wanted. The title commits under one lock of its own, so every thread that wants memory
+// waits for the zeroes: 123 MiB of them, 21 ms, inside one frame where 1-1 streams (2026-12-27). A thread of its own takes a
+// block's place when `take_dead` would give it away, zeroes it and keeps up to `READY_MAX` such.
+// `VKM_ALIAS_AHEAD=0`: zeroed at the commit, as before.
+typedef struct { uint32_t slot, was; } Ready;
+#define READY_MAX 4096 // 256 MiB
+static Ready ready[READY_MAX];
+static uint32_t n_ready;
+static uint64_t n_ahead;
+static char *block_ptr(uint32_t s);
+static BOOL lazy_on(void);
+static BOOL ahead_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VKM_ALIAS_AHEAD"); on = !(v && !strcmp(v, "0")); }
+    return on;
+}
+static void *zero_ahead(void *x) {
+    (void)x;
+    pthread_setname_np("vkmtl.zeroes");
+    for (;;) {
+        uint32_t was = 0, s = 0;
+        char *p = NULL;
+        os_unfair_lock_lock(&lock);
+        if (n_ready < READY_MAX && (s = take_dead(&was))) p = block_ptr(s);
+        os_unfair_lock_unlock(&lock);
+        if (!s) {
+            usleep(50000);
+            continue;
+        }
+        memset(p, 0, BLOCK);
+        os_unfair_lock_lock(&lock);
+        used[s - 1] = 0;
+        ready[n_ready++] = (Ready){s, was};
+        n_ahead++;
+        os_unfair_lock_unlock(&lock);
+    }
+    return NULL;
+}
+// A place zeroed ahead (the last one: its bytes are the likeliest to be near), else a block's given back. (Under the lock.)
+static uint32_t take_place(uint32_t *was, BOOL *clean) {
+    if (!n_ready) return take_dead(was);
+    Ready r = ready[--n_ready];
+    *was = r.was, *clean = YES;
+    return r.slot;
+}
+
 // The window the GPU addresses, once, before the title commits memory in it.
 // `base`: the guest address of the mirror's first byte.
 void vkm_alias_window(uint64_t lo, uint64_t hi, uint64_t base) {
@@ -179,6 +226,14 @@ void vkm_alias_window(uint64_t lo, uint64_t hi, uint64_t base) {
     start_s = now_s();
     win_lo = lo;
     win_hi = hi;
+    if (ahead_on() && reuse_on() && lazy_on()) {
+        pthread_attr_t at;
+        pthread_t t;
+        pthread_attr_init(&at);
+        pthread_attr_set_qos_class_np(&at, QOS_CLASS_UTILITY, 0);
+        pthread_create(&t, &at, zero_ahead, NULL);
+        pthread_attr_destroy(&at);
+    }
 }
 
 BOOL vkm_alias_on(void) { return win_hi != 0; }
@@ -193,18 +248,45 @@ static BOOL lazy_on(void) {
 
 static char *block_ptr(uint32_t s) { return (char *)views[(s - 1) / hb].contents + (uint64_t)((s - 1) % hb) * BLOCK; }
 
+// What commits cost, by step (ns): the lock, places and heaps, the mirror's tiles, zeroes, the mapping; and blocks, runs
+// mapped, bytes zeroed. A burst of 8 ms or more inside 50 ms goes to the log, the first 200 (a long frame's cause: the
+// title commits under one lock of its own, and every thread that wants memory waits).
+enum { C_LOCK, C_PLACE, C_TILE, C_ZERO, C_MAP, C_BLOCKS, C_RUNS, C_BYTES, C_CALLS, C_N };
+static uint64_t cost[C_N], burst[C_N], burst_from;
+static uint64_t ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static void burst_end(uint64_t now) { // (under the lock)
+    if (now - burst_from < 50000000) return;
+    uint64_t t = 0;
+    for (int i = 0; i <= C_MAP; i++) t += cost[i] - burst[i];
+    static int said;
+    if (t >= 8000000 && burst_from && said++ < 200)
+#define D(i) ((cost[i] - burst[i]) / 1e6)
+        vkm_log("vkmtl: alias: a burst of commits, %.1f ms in %.0f: %llu calls, %llu blocks, %llu mappings; its lock %.1f, places %.1f, tiles %.1f, %llu KiB of zeroes %.1f, the mapping %.1f", t / 1e6, (now - burst_from) / 1e6,
+                cost[C_CALLS] - burst[C_CALLS], cost[C_BLOCKS] - burst[C_BLOCKS], cost[C_RUNS] - burst[C_RUNS], D(C_LOCK), D(C_PLACE), D(C_TILE), (cost[C_BYTES] - burst[C_BYTES]) >> 10, D(C_ZERO), D(C_MAP));
+#undef D
+    memcpy(burst, cost, sizeof burst);
+    burst_from = now;
+}
+
 // [a, a + n) committed by the title: its host pages in the window mapped from the heaps, zeroed
 // where they were not committed already. 0, or the first address left as it was.
 uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
     uint64_t lo = MAX(a & ~(HPAGE - 1), win_lo), hi = MIN((a + n + HPAGE - 1) & ~(HPAGE - 1), win_hi), bad = 0;
     if (!win_hi || lo >= hi) return 0;
+    uint64_t t0 = ns(), t1;
     os_unfair_lock_lock(&lock);
+#define STEP(i) (t1 = ns(), cost[i] += t1 - t0, t0 = t1)
+    burst_end(ns());
+    cost[C_CALLS]++;
+    STEP(C_LOCK);
     @autoreleasepool {
         static id<MTLDevice> dev;
         if (!dev) dev = MTLCreateSystemDefaultDevice();
         for (uint64_t p = lo; p < hi && !bad;) {
             uint64_t b = (p - win_lo) / BLOCK, end = MIN(hi, win_lo + (b + 1) * BLOCK);
-            uint32_t was = 0, took = slot_of[b] ? 0 : take_dead(&was);
+            uint32_t was = 0;
+            BOOL clean = NO; // (zeroed ahead, and this block's from here on: nothing the GPU did there before)
+            uint32_t took = slot_of[b] ? 0 : take_place(&was, &clean);
             if (!slot_of[b]) from[b] = was;
             if (took) {
                 slot_of[b] = took;
@@ -240,10 +322,13 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
             // (Bound by the mirror before it lost its place: its tile mapped to the new one, the heap
             // resident with the set's next commit.)
             if (took) count_mapped(b, 1);
+            cost[C_BLOCKS]++;
+            STEP(C_PLACE);
             if (took && mapped[b] && !off[b] && bind_q) {
                 map_tile(b, took);
                 if (![in_set containsIndex:(took - 1) / hb]) [in_set addIndex:(took - 1) / hb], [late_heaps addObject:heaps[(took - 1) / hb]];
             }
+            STEP(C_TILE);
             if (!live[b]) n_live++, come_at[b] = now_s() - start_s;
             char *src = block_ptr(slot_of[b]);
             // (Runs of pages not committed yet; pages committed already keep their bytes.)
@@ -254,12 +339,15 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
                 while (e < end && !(live[b] >> ((e - win_lo) % BLOCK / HPAGE) & 1)) live[b] |= 1 << ((e - win_lo) % BLOCK / HPAGE), e += HPAGE;
                 uint8_t *u = &used[slot_of[b] - 1], want = 0;
                 for (uint64_t x = p; x < e; x += HPAGE) want |= 1 << ((x - win_lo) % BLOCK / HPAGE);
-                if (!(*u & want) && !mapped[b] && lazy_on()) n_spared += (e - p) / HPAGE;
-                else memset(src + (p - win_lo) % BLOCK, 0, e - p);
+                if (!(*u & want) && (!mapped[b] || clean) && lazy_on()) n_spared += (e - p) / HPAGE;
+                else memset(src + (p - win_lo) % BLOCK, 0, e - p), cost[C_BYTES] += e - p;
+                STEP(C_ZERO);
                 *u |= want;
                 mach_vm_address_t t = p;
                 vm_prot_t cur = 0, max = 0;
                 if (mach_vm_remap(mach_task_self(), &t, e - p, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (mach_vm_address_t)(src + (p - win_lo) % BLOCK), FALSE, &cur, &max, VM_INHERIT_NONE)) { bad = p; n_failed++; break; }
+                cost[C_RUNS]++;
+                STEP(C_MAP);
                 p = e;
             }
         }
@@ -270,6 +358,7 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
     for (id<MTLHeap> h in add) vkm_resident_add(d, h);
     os_unfair_lock_unlock(&lock);
     if (add) vkm_resident_commit(d);
+#undef STEP
     return bad;
 }
 

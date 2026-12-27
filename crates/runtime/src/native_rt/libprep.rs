@@ -52,9 +52,9 @@ type Form = (u64, bool, [u32; 3], u32);
 fn switches() -> String {
     // (And those no program's translation or pipeline looks at: where the game and its native code are, the window, the
     // controller, the pass that packs the stores. A game folder moved, or a launcher's setting, asked for a preparation.)
-    const OWN: [&str; 16] = [
+    const OWN: [&str; 17] = [
         "DS_HOSTED", "DS_DIAGNOSTICS_SET", "DS_IME_TEXT", "DS_RUN_IGNORE_PIDS", "DS_GAME", "DS_LIFTED", "DS_GAME_ARGS", "DS_COMPACT_PASS", "DS_FULLSCREEN", "DS_DISPLAY_MODE",
-        "DS_FRAMEGEN", "DS_FRAME_CAP", "DS_RUMBLE", "DS_HAPTICS", "DS_INPUT", "DS_PLAYER_BENCH",
+        "DS_FRAMEGEN", "DS_FRAME_CAP", "DS_RUMBLE", "DS_HAPTICS", "DS_INPUT", "DS_PLAYER_BENCH", "DS_HDR",
     ];
     let mut v: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("DS_") && !k.starts_with("DS_NATIVE_PREPARE") && k != "DS_NATIVE_CACHE_DIR" && !OWN.contains(&k.as_str())).map(|(k, v)| format!("{k}={v}")).collect();
     v.sort();
@@ -362,7 +362,8 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
 /// while two of its effects compiled, 2026-12-26) and marked itself done; made once more, only
 /// what is missing is compiled. 3: the compute variants known from play (`keep_known`).
 /// 4: the graphics ones too (`keep_known_gfx`).
-const PAIRS: u32 = 4;
+/// 5: the variants met on the M5 Pro in three hours of play (1-1 to 5-1, 2026-12-27).
+const PAIRS: u32 = 5;
 
 /// The launcher's check for the native renderer (`--translation-fingerprint`): the device, its
 /// driver, the preparation's key and its pipelines' form, as `prepared.txt` names them.

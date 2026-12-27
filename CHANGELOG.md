@@ -2,6 +2,18 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.8
+
+- Shorter pauses where the game loads the next part of a level, most of all on Macs with 24 GB. The game's threads waited for the
+  port in three places: up to 45 ms for memory given back while textures were being checked, up to 21 ms for new memory to be
+  zeroed, up to 20 ms for the textures of a new area to be written one after another. In our tests these waits are now under 10 ms
+  in nearly every frame.
+- The rain in the Depraved Chasm (5-1) no longer hides the level: its drops were drawn solid and are now nearly transparent, as the game
+  asks for.
+- The preparation also builds 1,700 more variants of the shaders, those three hours of play on an M5 Pro asked for. The shaders are prepared once
+  more after this update.
+- Memory kept for the graphics chip's commands is given back when it has grown, so it no longer adds up through a long session.
+
 ## 0.1.7
 
 - A little faster where the graphics chip is the limit: about 2 to 3 % in 1-1 (54-55 FPS at 1080p on an M3 Max with 30 GPU cores, 53-54

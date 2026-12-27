@@ -6,6 +6,7 @@ import AppKit
 import SwiftUI
 
 struct LauncherView: View {
+    /// Whether a display here can show more than white.
     static let size = CGSize(width: 940, height: 724)
 
     @ObservedObject var model: LauncherModel

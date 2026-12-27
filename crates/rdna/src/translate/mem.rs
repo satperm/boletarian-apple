@@ -4298,6 +4298,12 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     write_result(tr, res)
 }
 
+/// `DS_TR_CMP_FINITE=0`: a comparison's weights as the coordinates give them, NaN too, as before 2026-12-27.
+fn weigh_finite() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_TR_CMP_FINITE").ok().as_deref() != Some("0"))
+}
+
 /// Depth-comparison sampling of a color image (emulated: Vulkan defines
 /// comparison only for depth formats): gathers the 2x2 footprint with a plain
 /// sampler, compares each texel with the reference by the S# DEPTH_COMPARE_FUNC
@@ -4366,7 +4372,17 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
         let x = e(tr.b.composite_extract(f, None, coord, [k as u32]))?;
         let tx = e(tr.b.f_mul(f, None, x, nf))?;
         let tx = e(tr.b.f_sub(f, None, tx, half))?;
-        *fk = tr.glsl1(f, GLOp::Fract, tx)?;
+        let w = tr.glsl1(f, GLOp::Fract, tx)?;
+        *fk = if !weigh_finite() {
+            w
+        } else {
+            // An infinite or NaN coordinate has no weight: the hardware's sampler gives a number whatever the
+            // coordinates are, a mix by a NaN weight gives a NaN. (The rain's drops look into the map of what is under
+            // a roof with its matrix; a level that has no such map leaves the matrix unset, 5-1: every drop's opacity
+            // was a NaN, drawn solid, 2026-12-27.)
+            let inf = super::alu::nonfinite_bits(tr, tx)?;
+            e(tr.b.select(f, None, inf, zero, w))?
+        };
     }
     let bottom = tr.glsl3(f, GLOp::FMix, c[3], c[2], fr[0])?;
     let top = tr.glsl3(f, GLOp::FMix, c[0], c[1], fr[0])?;

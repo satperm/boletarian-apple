@@ -30,7 +30,8 @@ do {
     check(e["DS_NATIVE_X"] == "3" && e["future"] == nil, "only the game's own lines are passed")
     check(e["DS_RUMBLE"] == "0" && e["MTL_HUD_ENABLED"] == "1", "vibration off, HUD on")
     let d = LaunchSettings().environment
-    check(d["DS_RENDER_SIZE"] == "1920x1080" && d["DS_UPSCALER"] == "off" && d["DS_FRAME_CAP"] == nil && d["DS_FRAMEGEN"] == nil, "defaults: native")
+    check(d["DS_RENDER_SIZE"] == "1920x1080" && d["DS_UPSCALER"] == "off" && d["DS_FRAME_CAP"] == nil && d["DS_FRAMEGEN"] == nil && d["DS_HDR"] == nil, "defaults: native")
+    check(LaunchSettings(text: "HDR=1\n").environment["DS_HDR"] == nil, "an old file's HDR=1 does nothing (0.1.8)")
     check(!s.summary.joined().contains("/Games"), "the summary names no folder")
     let l = Layout(bundle: URL(fileURLWithPath: "/A/B.app"), env: ["BOLETARIAN_DATA": tmp.path])
     let b = LaunchSettings.base(layout: l, home: l.data, game: URL(fileURLWithPath: "/g"))

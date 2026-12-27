@@ -53,7 +53,9 @@ pub fn dynamic_range() -> u32 {
     if at == 0 || now.saturating_sub(at) >= 2000 {
         CHECKED_MS.store(now.max(1), Ordering::Relaxed);
         let monitor = crate::gpu::vk::window::current_monitor();
-        let hdr_screen = crate::pcsettings::hdr_allowed() && monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some();
+        // (macOS: the layer offers HDR10 only where the player asked for it, `DS_HDR=1`, and the screen shows it.)
+        let hdr_screen = crate::pcsettings::hdr_allowed()
+            && if cfg!(target_os = "macos") { crate::native_rt::present::hdr10_offered() } else { monitor.as_ref().and_then(|(_, dev)| crate::display::hdr_now(dev)).is_some() };
         // (The native renderer shows the title's pictures through a swapchain of its own, HDR10
         // where the window's surface offers it: told HDR without it, the title would draw HDR10
         // values the window shows as SDR ones, a wrong picture on an HDR desktop (players' HDR

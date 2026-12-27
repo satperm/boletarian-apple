@@ -2687,12 +2687,17 @@ static FAULTS_AT_RESET: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 /// Adds a call and its time to HOST_CALLS[k], [k + 1].
 fn note_host_call(k: usize, t0: std::time::Instant) {
+    note_host_call_with(k, t0, String::new);
+}
+
+/// `note_host_call`, with more of its story for the hitch line.
+fn note_host_call_with(k: usize, t0: std::time::Instant, more: impl FnOnce() -> String) {
     use std::sync::atomic::Ordering::Relaxed;
     HOST_CALLS[k].fetch_add(1, Relaxed);
     HOST_CALLS[k + 1].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     // (A long one, its waits for the guest memory's readers and armings
     // included, is a hitch cause.)
-    crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Mirror, t0, || ["a commit", "", "a decommit", "", "", "a protection change", "", "an unmap note"].get(k).copied().unwrap_or("a host memory call").to_string());
+    crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Mirror, t0, || ["a commit", "", "a decommit", "", "", "a protection change", "", "an unmap note"].get(k).copied().unwrap_or("a host memory call").to_string() + &more());
 }
 
 /// This process's page faults so far.
@@ -2921,6 +2926,10 @@ pub fn retry_deferred() {
 /// `table_view_held` after.
 pub static GUEST_READERS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
+/// The texture reader (`native_rt::tex`) that last took `GUEST_READERS`: 1 a first fill, 2 the fill
+/// thread, 3 a check's points, 4 a check's whole read (0: none under way). Diagnosis only.
+pub static READER_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Whether a view of the mapping table taken at generation `g0` (`MAP_GEN`
 /// read before the table checks) still holds now that `GUEST_READERS` is
 /// held: no mapping or protection change since. Unmaps and protection
@@ -2948,6 +2957,23 @@ pub fn table_view_held_for(g0: u64, start: u64, end: u64) -> bool {
         return false;
     }
     !c.iter().rev().take_while(|&&(g, _, _)| g > g0).any(|&(_, s, e)| s < end && start < e)
+}
+
+/// The generation now, when no mapping or protection change since generation `g0` touched guest
+/// [start, end): a view that held at `g0` holds at it, too, whether the changes in between are
+/// made yet or still wait for the readers (they are elsewhere). `None`: one touched it, or the
+/// list no longer reaches back to `g0`.
+pub fn untouched_since(g0: u64, start: u64, end: u64) -> Option<u64> {
+    let c = CHANGES.read();
+    // (Read under the list's lock: every change up to it is listed.)
+    let now = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    if now == g0 {
+        return Some(now);
+    }
+    if c.front().is_none_or(|&(g, _, _)| g > g0 + 1) {
+        return None;
+    }
+    (!c.iter().rev().take_while(|&&(g, _, _)| g > g0).any(|&(_, s, e)| s < end && start < e)).then_some(now)
 }
 
 /// Whether every page of [a, a+len) is committed and readable now (operating
@@ -3127,6 +3153,9 @@ fn host_decommit(addr: u64, size: u64) {
         vec![(addr, addr + size)]
     };
     let mut decommitted = false;
+    // (Its time before the locks, in them, and in the kernel; who read guest memory as it came: the hitch line.)
+    let (ahead, by) = (t0.elapsed(), READER_AT.load(std::sync::atomic::Ordering::Relaxed));
+    let (mut readers, mut arm, mut free) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
     for (addr, end) in parts {
         let size = end - addr;
         if defer_decommits() && crate::gpu::imports_may_cover(addr, size) {
@@ -3138,17 +3167,24 @@ fn host_decommit(addr: u64, size: u64) {
             HOST_CALLS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
+        let t1 = std::time::Instant::now();
         let _readers_out = GUEST_READERS.write();
+        let t2 = std::time::Instant::now();
         let _arm = crate::gpu::resident::remap_guard();
+        let t3 = std::time::Instant::now();
         for (a, e) in host_pieces(addr, addr + size) {
             unsafe { VirtualFree(a as _, (e - a) as usize, MEM_DECOMMIT) };
         }
+        readers += t2 - t1;
+        arm += t3 - t2;
+        free += t3.elapsed();
         crate::gpu::resident::settled(addr, size);
         decommitted = true;
     }
     // (Counted as before: deferred decommits are counted apart.)
     if decommitted {
-        note_host_call(2, t0);
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        note_host_call_with(2, t0, || format!(" of {} KiB: {:.1} ms before, {:.1} for the readers of guest memory (texture reader {by}), {:.1} for the armings, {:.1} in the kernel", size >> 10, ms(ahead), ms(readers), ms(arm), ms(free)));
     }
 }
 
@@ -3968,11 +4004,15 @@ mod tests {
         assert!(revalidate(&mut runs, g0, g1));
         assert_eq!(runs, vec![(0x1_0000, 0x2_0000, true)]);
         assert!(!revalidate(&mut runs, u64::MAX, g1), "a cache never filled");
+        assert_eq!(untouched_since(g0, 0x1_0000, 0x2_0000), Some(g1), "changes beside it");
+        assert_eq!(untouched_since(g0, 0x5_0000, 0x6_0000), None, "one inside it");
+        assert_eq!(untouched_since(g1, 0x5_0000, 0x6_0000), Some(g1), "none since");
         for _ in 0..CHANGES_KEEP + 1 {
             bump_gen(0x9_0000, 0x9_1000);
         }
         let g2 = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
         assert!(!revalidate(&mut runs, g1, g2), "changes no longer all known");
+        assert_eq!(untouched_since(g1, 0x1_0000, 0x2_0000), None, "changes no longer all known");
     }
 
     /// `direct_over` and `blocks_over` name what a walk over everything names, through random

@@ -35,7 +35,7 @@ Boletarian Apple is an unofficial macOS port of the PS5 version of Demon's Souls
 - **The graphics half.** The renderer's Vulkan calls go straight to Metal 4 through a layer written for this game. There
   is no MoltenVK, and the game's shaders are compiled ahead from its files.
 
-**Status: 0.1.6, an early release.** Every level loads and runs without errors in automated tours, and the game is being
+**Status: 0.1.8, an early release.** Every level loads and runs without errors in automated tours, and the game is being
 played from the start on two Macs (M3 Max with 36 GB, M5 Pro with 24 GB). A full playthrough has not been done yet.
 
 <table>
@@ -109,30 +109,30 @@ available once the native game has been built. **Share on GitHub…** opens an i
 Macs are welcome.
 
 **58.5 FPS on average over every level: native 1080p, no upscaler, no generated frames.** M3 Max (30 GPU cores, 36 GB), High Power
-mode, macOS 27.3.1, the launcher's own benchmark of 26 December 2026. **An M5 Pro** (20 GPU cores, 24 GB) comes to **59.8**
-with 0.1.4 (54.7 with 0.1.1), the cap being 60. The M3 Max's numbers are from 0.1.3; five runs of 0.1.2 to 0.1.4 gave 57.8 to 58.5.
+mode, macOS 27.3.1, the launcher's own benchmark of 27 December 2026 with 0.1.8. **An M5 Pro** (20 GPU cores, 24 GB) comes to **59.8**,
+the cap being 60.
 
 | Level | M3 Max | FPS | 1% low | M5 Pro, FPS | 1% low |
 |---|---|---:|---:|---:|---:|
-| The Nexus | `████████████████████` | **59.1** | 54 | **59.9** | 54 |
-| Boletaria 1-1 | `██████████████████░░` | **53.7** | 51 | **59.9** | 55 |
-| Boletaria 1-2 | `████████████████████` | **59.9** | 55 | **59.9** | 51 |
-| Boletaria 1-3 | `███████████████████░` | **56.0** | 51 | **59.9** | 52 |
-| Boletaria 1-4 | `██████████████████░░` | **54.2** | 51 | **60.0** | 55 |
-| Stonefang 2-1 | `████████████████████` | **60.0** | 51 | **59.9** | 55 |
-| Stonefang 2-2 | `████████████████████` | **59.9** | 53 | **60.0** | 54 |
-| Stonefang 2-3 | `████████████████████` | **59.9** | 53 | **60.0** | 54 |
-| Latria 3-1 | `██████████████████░░` | **54.2** | 48 | **58.2** | 48 |
-| Latria 3-2 | `████████████████████` | **59.9** | 51 | **60.0** | 51 |
-| Latria 3-3 | `████████████████████` | **60.0** | 51 | **59.9** | 58 |
-| Shrine of Storms 4-1 | `████████████████████` | **59.2** | 52 | **59.9** | 53 |
-| Shrine of Storms 4-2 | `████████████████████` | **60.0** | 52 | **59.9** | 51 |
-| Shrine of Storms 4-3 | `████████████████████` | **59.9** | 52 | **59.9** | 51 |
-| Valley of Defilement 5-1 | `████████████████████` | **59.9** | 59 | **59.9** | 51 |
-| Valley of Defilement 5-2 | `████████████████████` | **59.9** | 53 | **59.9** | 51 |
-| Valley of Defilement 5-3 | `████████████████████` | **59.9** | 58 | **60.0** | 51 |
+| The Nexus | `████████████████████` | **59.6** | 51 | **59.3** | 53 |
+| Boletaria 1-1 | `██████████████████░░` | **55.0** | 51 | **59.9** | 56 |
+| Boletaria 1-2 | `████████████████████` | **60.0** | 53 | **59.9** | 56 |
+| Boletaria 1-3 | `██████████████████░░` | **55.4** | 52 | **59.9** | 54 |
+| Boletaria 1-4 | `██████████████████░░` | **54.4** | 50 | **59.9** | 53 |
+| Stonefang 2-1 | `████████████████████` | **59.9** | 55 | **60.0** | 51 |
+| Stonefang 2-2 | `████████████████████` | **59.9** | 54 | **59.9** | 54 |
+| Stonefang 2-3 | `████████████████████` | **59.9** | 53 | **59.9** | 56 |
+| Latria 3-1 | `██████████████████░░` | **53.8** | 47 | **57.8** | 40 |
+| Latria 3-2 | `████████████████████` | **59.9** | 57 | **59.9** | 52 |
+| Latria 3-3 | `████████████████████` | **59.9** | 54 | **59.9** | 51 |
+| Shrine of Storms 4-1 | `████████████████████` | **59.2** | 54 | **59.9** | 53 |
+| Shrine of Storms 4-2 | `████████████████████` | **59.9** | 52 | **59.9** | 57 |
+| Shrine of Storms 4-3 | `████████████████████` | **59.9** | 51 | **59.9** | 55 |
+| Valley of Defilement 5-1 | `████████████████████` | **59.9** | 57 | **60.0** | 51 |
+| Valley of Defilement 5-2 | `████████████████████` | **59.9** | 56 | **60.0** | 51 |
+| Valley of Defilement 5-3 | `████████████████████` | **59.9** | 56 | **60.0** | 51 |
 
-No frame of the M3 Max's run took longer than 33 ms, and the game used 20.2 GB of memory at most. The hero stands still at each level's start; in play the
+No frame of the M3 Max's run took longer than 33 ms, and the game used 20.8 GB of memory at most. The hero stands still at each level's start; in play the
 first arena before the castle gives about 52 FPS and the heaviest bosses' arenas 47-52. With frame interpolation: about 47 frames drawn, 94 shown. A Mac that is hot
 (right after the first start's shader preparation, for one) gives less: with 0.1.0 the same benchmark then came to 50.4 and not 57.5.
 
@@ -144,7 +144,8 @@ them under 50.
 ## Known issues
 
 - Only two Macs have been tested. Macs with 16 or 18 GB are not supported yet.
-- On a Mac with 24 GB macOS compresses and swaps part of the game's memory (0.6 GB of swap in a benchmark on an M5 Pro).
+- On a Mac with 24 GB macOS compresses part of the game's memory (12 of 21 GB in a benchmark on an M5 Pro). When a lot of it is
+  needed at once, a frame takes 40-150 ms: a short pause now and then, mostly where the next part of a level comes in.
 - Now and then macOS keeps some of the game's GPU memory after the game has ended (seen in about 1 run of 50, 4-11 GB). Only
   a restart gives it back. The launcher says so when it finds a lot held.
 - Changing the menu or subtitle language makes the menu pause for a moment at each step.
@@ -171,8 +172,7 @@ sent until you submit it. Benchmark reports are shared the same way. Never attac
   - flexible pipeline states: one general pipeline at once, the specialised one later, for a much shorter shader preparation;
   - pipeline harvesting and ahead-of-time compilation per GPU family, for the same reason;
   - MetalFX's denoising upscaler and ray tracing for reflections and ambient occlusion: a better picture on M3 and newer, as an option;
-  - colour attachment mapping and pass suspension: fewer render passes and less memory traffic, which helps the base chips most;
-  - HDR output (EDR) on the MacBook Pro's screen, from the game's own HDR mode.
+  - colour attachment mapping and pass suspension: fewer render passes and less memory traffic, which helps the base chips most.
 
 ## How it works
 

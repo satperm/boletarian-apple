@@ -972,6 +972,7 @@ void vkm_pipe_count(VkmPipeline *p) {
 // Who holds this layer's memory, a line every 30 s (`wsi.m`, at a present). "graphics" is the kernel's own count of
 // Metal's memory in the footprint, malloc the C heap's (Metal's objects; Rust's memory is mimalloc's, in neither).
 _Atomic long vkm_mem_cmds, vkm_mem_allocs, vkm_mem_rings;
+extern _Atomic long vkm_mem_renewed; // (cmd.m)
 void vkm_mem_report(VkmDevice *d) {
     static double next;
     double now = vkm_now_ms();
@@ -986,10 +987,10 @@ void vkm_mem_report(VkmDevice *d) {
         const double M = 1048576;
         vkm_log("vkmtl: memory: footprint %.0f MiB (graphics %.0f, compressed %.0f), Metal's count %.0f; malloc %.0f in use of %.0f held; "
                 "graphics pipelines %ld, %.0f MiB; compute %ld, %.0f MiB (%ld shared a state); libraries held for good %ld; "
-                "command buffers %ld, allocators %.0f MiB, upload rings %.0f MiB",
+                "command buffers %ld, allocators %.0f MiB (%ld made anew), upload rings %.0f MiB",
                 vi.phys_footprint / M, vi.ledger_tag_graphics_footprint / M, vi.compressed / M, d.dev.currentAllocatedSize / M, ms.size_in_use / M, ms.size_allocated / M,
                 (long)pipes_n[0], pipes_b[0] / M, (long)pipes_n[1], pipes_b[1] / M, (long)cps_shared, (long)libs_n,
-                (long)vkm_mem_cmds, vkm_mem_allocs / M, vkm_mem_rings / M);
+                (long)vkm_mem_cmds, vkm_mem_allocs / M, (long)vkm_mem_renewed, vkm_mem_rings / M);
         vkm_log("vkmtl: memory: the residency set holds %.0f MiB in %lu; the GPU's limit %.0f MiB", d.residency.allocatedSize / M, (unsigned long)d.residency.allocationCount, d.dev.recommendedMaxWorkingSetSize / M); //~
         // (`VKM_MEM_LIST=1`, diagnosis: the residency set's allocations by kind, label and size.)
         if (!getenv("VKM_MEM_LIST")) return;
@@ -1093,4 +1094,16 @@ void vkm_fill_init(VkmDevice *d) {
         if (s) [cl addObject:s];
     }
     if (cl.count == 3) d.clearKs = cl;
+}
+
+// What the kernel did for this process's memory so far: pages taken out of the compressor, and all page faults. (The
+// first takes the map's lock for reading: not on a thread that must not wait.)
+void vkm_paging(uint64_t out[2]) {
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    memset(&vi, 0, sizeof vi);
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) out[0] = (uint64_t)(uint32_t)vi.decompressions;
+    task_events_info_data_t ev;
+    n = TASK_EVENTS_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev, &n) == KERN_SUCCESS) out[1] = (uint64_t)(uint32_t)ev.faults;
 }

@@ -103,15 +103,43 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhy
 
 static const VkFormat SURFACE_FORMATS[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R16G16B16A16_SFLOAT};
 
+// HDR10 (BT.2020, ST 2084) is offered where the player asked for it, `DS_HDR=1`, and the screen shows more than white:
+// the title is told its output is HDR only then (`present.rs`, `hdr10_offered`), and draws its pictures so itself.
+static BOOL hdr_offered(void) {
+    static int ask = -1;
+    if (ask < 0) ask = getenv("DS_HDR") && !strcmp(getenv("DS_HDR"), "1");
+    if (!ask) return NO;
+    double most = 1;
+    for (NSScreen *s in NSScreen.screens) most = MAX(most, s.maximumPotentialExtendedDynamicRangeColorComponentValue);
+    static _Atomic int said;
+    if (!said++) vkm_log("vkmtl: HDR asked for: the screens show up to %.1f times white", most);
+    return most > 1.01;
+}
+
+// The layer's colours: as they were for an SDR swapchain; BT.2020 with ST 2084's curve for an HDR10 one, brighter than
+// white allowed.
+static void layer_colours(CAMetalLayer *l, BOOL hdr) {
+    static BOOL was;
+    if (hdr == was) return;
+    was = hdr;
+    CGColorSpaceRef c = hdr ? CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ) : NULL;
+    l.colorspace = c;
+    if (c) CGColorSpaceRelease(c);
+    l.wantsExtendedDynamicRangeContent = hdr;
+    l.EDRMetadata = hdr ? [CAEDRMetadata HDR10MetadataWithMinLuminance:0.001 maxLuminance:1000 opticalOutputScale:100] : nil;
+    vkm_log("vkmtl: the window shows %s", hdr ? "HDR10" : "SDR");
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkm_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *count, VkSurfaceFormatKHR *out) {
     (void)pd, (void)s;
-    uint32_t n = sizeof SURFACE_FORMATS / sizeof SURFACE_FORMATS[0];
+    const uint32_t sdr = sizeof SURFACE_FORMATS / sizeof SURFACE_FORMATS[0], n = sdr + (hdr_offered() ? 1 : 0);
     if (!out) {
         *count = n;
         return VK_SUCCESS;
     }
     uint32_t k = MIN(*count, n);
-    for (uint32_t i = 0; i < k; i++) out[i] = (VkSurfaceFormatKHR){SURFACE_FORMATS[i], VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    for (uint32_t i = 0; i < k; i++)
+        out[i] = i < sdr ? (VkSurfaceFormatKHR){SURFACE_FORMATS[i], VK_COLOR_SPACE_SRGB_NONLINEAR_KHR} : (VkSurfaceFormatKHR){VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT};
     *count = k;
     return k < n ? VK_INCOMPLETE : VK_SUCCESS;
 }
@@ -139,6 +167,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateSwapchainKHR(VkDevice dv, const VkSwapc
     CAMetalLayer *l = s.layer;
     l.device = d.dev;
     l.pixelFormat = pf;
+    layer_colours(l, ci->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT);
     l.framebufferOnly = NO;
     l.displaySyncEnabled = ci->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR;
     l.maximumDrawableCount = 3;

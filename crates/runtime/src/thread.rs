@@ -216,6 +216,30 @@ pub fn enter(t: &'static GuestThread) {
     }
 }
 
+/// The calling thread at the user-interactive QoS (macOS), as the renderer's own threads
+/// (`pin_native`), or back at the default one: for the threads a submission waits for, the
+/// textures' fill thread and the pool's helpers at its jobs, which stood behind the title's
+/// workers. Whether it was changed: `DS_NATIVE_FILL_QOS=0` leaves them all at the default.
+pub fn raise_fill(up: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_QOS").ok().as_deref() != Some("0")) {
+            return false;
+        }
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos: u32, rel: i32) -> i32;
+        }
+        unsafe { pthread_set_qos_class_self_np(if up { 0x21 } else { 0x15 }, 0) };
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = up;
+        false
+    }
+}
+
 /// The native renderer's own threads (the pre-walk, the records' thread, the walk, the executor, its
 /// guest, look, grave and texture refresh threads, the submission thread and the recording worker)
 /// on the front end's logical CPUs (`gpu::tune::cp_cpus`, by default one last-level cache's where

@@ -417,6 +417,20 @@ fn mapped_now_from(t: &Table, base: u64, plan: &Plan, parts: &[usize], from: usi
         .collect()
 }
 
+/// `mem::READER_AT` while a texture reader holds the guest-reader lock.
+struct ReaderAt;
+impl ReaderAt {
+    fn new(k: u32) -> ReaderAt {
+        crate::mem::READER_AT.store(k, Ordering::Relaxed);
+        ReaderAt
+    }
+}
+impl Drop for ReaderAt {
+    fn drop(&mut self) {
+        crate::mem::READER_AT.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Diagnosis (`native cmpprog`, `images::Reg::cmp_guest`): `parts` of the texture at `base`
 /// detiled from guest memory now, each `None` when it is not mapped.
 pub fn guest_parts(base: u64, plan: &Plan, parts: &[usize]) -> Vec<Option<Vec<u8>>> {
@@ -485,11 +499,23 @@ const ZEROED: u64 = 0x3333_3333_3333_3333;
 
 /// A hash of `n` guest bytes at `a` (four lanes of 64-bit words), never one of the marks above.
 fn hash(a: u64, n: usize) -> u64 {
+    hash_between(a, n, usize::MAX, || true).unwrap_or(UNMAPPED)
+}
+
+/// `hash`, `between` asked after every `piece` bytes (a multiple of 32) whether to go on (`None`: no).
+fn hash_between(a: u64, n: usize, piece: usize, mut between: impl FnMut() -> bool) -> Option<u64> {
     let mut h = [0x243F_6A88_85A3_08D3u64, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
     let p = a as *const u64;
     let words = n / 8;
     let mut i = 0;
+    let mut stop = piece / 8;
     while i + 4 <= words {
+        if i >= stop {
+            if !between() {
+                return None;
+            }
+            stop = i + piece / 8;
+        }
         for (l, hl) in h.iter_mut().enumerate() {
             // SAFETY: inside the caller's mapped part, under the guest-reader lock.
             let x = unsafe { p.add(i + l).read_unaligned() };
@@ -503,7 +529,7 @@ fn hash(a: u64, n: usize) -> u64 {
         t = t.rotate_left(8) ^ unsafe { *((a + k as u64) as *const u8) } as u64;
     }
     let v = h[0] ^ h[1].rotate_left(13) ^ h[2].rotate_left(29) ^ h[3].rotate_left(43) ^ t.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    if v == NONE || v == UNMAPPED || v == ZEROED { v ^ 1 } else { v }
+    Some(if v == NONE || v == UNMAPPED || v == ZEROED { v ^ 1 } else { v })
 }
 
 /// Where nothing tells the title's own writes (macOS has no write watch), a texture's memory is
@@ -563,6 +589,9 @@ fn calm_report() {
             let why = |k: usize| [0, 1, 2].map(|w| WHOLE_WHY[k * 3 + w].load(Ordering::Relaxed) >> 20);
             crate::info!("native textures: checks: {:.0} MiB a second read whole, the thread {:.1} % busy; {} looks at points, {} parts changed there, {} changes only a whole read found", (b - b0) as f64 / 1048576.0 / s, (us - us0) as f64 / 1e4 / s, LOOKS.load(Ordering::Relaxed), LOOK_HITS.load(Ordering::Relaxed), LOOK_MISSES.load(Ordering::Relaxed));
             crate::info!("native textures: read whole since the start, MiB by why (its turn, points, told): block {:?}, depth {:?}, large {:?}, other {:?}", why(0), why(1), why(2), why(3));
+            let (hw, hw_ns) = ::native::exec::host_writes::waited();
+            let of = |k: usize| STATS[k].load(Ordering::Relaxed);
+            crate::info!("native textures: first fills since the start: {} pieces, {} MiB, {:.0} ms of threads' time; submissions waited for them {} times, {:.0} ms", of(FILLER_JOBS), of(FILL_BYTES) >> 20, of(FILLER_US) as f64 / 1e3, hw, hw_ns as f64 / 1e6);
             *l = Some((now, b, us));
         }
         _ => {}
@@ -587,6 +616,92 @@ fn hash_parts(base: u64, plan: &Plan, parts: &[usize], mapped: &[bool]) -> Vec<u
     out.into_iter().map(AtomicU64::into_inner).collect()
 }
 
+/// The guest-reader lock held for this many bytes read at most by the checks (`Held`): a job thread of
+/// the title that gives memory back waits for it with the memory manager's lock in hand, and then so
+/// does everything that maps memory: 24-45 ms of a frame on a 24 GB Mac, where a 64 MiB texture's pages
+/// come out of the compressor as they are read (the M5 Pro, 2026-12-27). `DS_NATIVE_TEX_YIELD=0`: held for the
+/// whole texture, as before.
+const READ_HOLD: u64 = 4 << 20;
+
+fn read_hold() -> u64 {
+    static H: OnceLock<u64> = OnceLock::new();
+    *H.get_or_init(|| if std::env::var("DS_NATIVE_TEX_YIELD").ok().as_deref() == Some("0") { u64::MAX } else { READ_HOLD })
+}
+
+/// The guest-reader lock over a texture's parts, let go for a moment between pieces when a change of the
+/// mapping waits for it; the parts mapped are looked at again then (`mapped`: a part once found
+/// unmapped stays so).
+struct Held<'a> {
+    lock: parking_lot::RwLockReadGuard<'static, ()>,
+    table: &'a Table,
+    base: u64,
+    plan: &'a Plan,
+    parts: &'a [usize],
+    mapped: Vec<bool>,
+    /// The mapping's generation `mapped` is known to hold at.
+    seen: u64,
+}
+
+impl<'a> Held<'a> {
+    fn new(table: &'a Table, base: u64, plan: &'a Plan, parts: &'a [usize]) -> Held<'a> {
+        let lock = crate::mem::GUEST_READERS.read();
+        let mapped = mapped_now(table, base, plan, parts);
+        Held { lock, table, base, plan, parts, mapped, seen: table.g0 }
+    }
+
+    /// Between two pieces: whoever waits to change the mapping goes first.
+    fn pause(&mut self) {
+        if read_hold() == u64::MAX {
+            return;
+        }
+        parking_lot::RwLockReadGuard::bump(&mut self.lock);
+        // (From one piece to the next, not from the check's start: the title gives memory back in
+        // dozens of small parts, the list of changes no longer reached back, and asking the system
+        // about the whole texture after each part cost 2-3 ms with the next one waiting: 50-75 ms
+        // of a frame, 2026-12-27.)
+        if let Some(g) = crate::mem::untouched_since(self.seen, self.base, self.base + self.plan.size) {
+            self.seen = g;
+            return;
+        }
+        let now = mapped_now(self.table, self.base, self.plan, self.parts);
+        for (m, n) in self.mapped.iter_mut().zip(now) {
+            *m &= n;
+        }
+    }
+
+    /// `hash_parts` over all of the parts, in pieces.
+    fn hash(&mut self) -> Vec<u64> {
+        let (plan, parts, hold) = (self.plan, self.parts, read_hold());
+        let mut out = vec![UNMAPPED; parts.len()];
+        let mut a = 0;
+        while a < parts.len() {
+            let (mut b, mut bytes) = (a, 0u64);
+            while b < parts.len() && (b == a || bytes + plan.range(parts[b]).1 <= hold) {
+                bytes += plan.range(parts[b]).1;
+                b += 1;
+            }
+            if b == a + 1 && bytes > hold {
+                if self.mapped[a] {
+                    let (o, l) = plan.range(parts[a]);
+                    let at = self.base + o;
+                    let h = hash_between(at, l as usize, hold as usize, || {
+                        self.pause();
+                        self.mapped[a]
+                    });
+                    out[a] = h.unwrap_or(UNMAPPED);
+                }
+            } else {
+                out[a..b].copy_from_slice(&hash_parts(self.base, plan, &parts[a..b], &self.mapped[a..b]));
+            }
+            a = b;
+            if a < parts.len() {
+                self.pause();
+            }
+        }
+        out
+    }
+}
+
 /// A piece of a first fill for the fill thread (`filler`): its parts (part, offset in `dst`,
 /// mapped when the executor looked), the mapping table then, the staging ring's bytes it writes,
 /// and the write held until they are written.
@@ -597,6 +712,8 @@ struct FillJob {
     table: Table,
     dst: usize,
     len: usize,
+    /// When it was handed to the fill thread.
+    at: std::time::Instant,
     _write: ::native::exec::host_writes::HostWrite,
 }
 
@@ -611,40 +728,87 @@ const FILL_HOLD: u64 = 4 << 20;
 /// at a time under the guest-reader lock and by its own look at the mapping (a part unmapped
 /// since the executor's look zeroed instead, counted), the others zeroed; its write then done.
 fn filler(rx: std::sync::mpsc::Receiver<FillJob>) {
+    crate::gpu::pool::urgent();
     while let Ok(j) = rx.recv() {
-        let t0 = std::time::Instant::now();
-        let plan = &*j.plan;
-        let idx: Vec<usize> = j.parts.iter().map(|p| p.0).collect();
-        // SAFETY: `len` bytes of the staging ring the executor reserved for this piece: theirs
-        // until the submission of its copy, which waits for this job's write.
-        let dst = unsafe { std::slice::from_raw_parts_mut(j.dst as *mut u8, j.len) };
-        let mut a = 0;
-        while a < j.parts.len() {
-            let (mut b, mut held) = (a, 0u64);
-            while b < j.parts.len() && (b == a || held + plan.packed(j.parts[b].0) <= FILL_HOLD) {
-                held += plan.packed(j.parts[b].0);
-                b += 1;
+        let mut jobs = vec![j];
+        while fill_together() && jobs.len() < FILL_TOGETHER {
+            let Ok(j) = rx.try_recv() else { break };
+            jobs.push(j);
+        }
+        if jobs.len() == 1 {
+            fill_piece(jobs.pop().expect("one"));
+            continue;
+        }
+        // (Each piece whole on one thread of the pool, which may ask the others for its larger
+        // mips; no thread waits for the lock with a piece's own parts handed out.)
+        let jobs: Vec<parking_lot::Mutex<Option<FillJob>>> = jobs.into_iter().map(|j| parking_lot::Mutex::new(Some(j))).collect();
+        crate::gpu::pool::for_each(jobs.len(), &|k| {
+            let j = jobs[k].lock().take();
+            if let Some(j) = j {
+                fill_piece(j);
             }
-            let ps = &j.parts[a..b];
-            let _readers = crate::mem::GUEST_READERS.read();
-            let now = mapped_now_from(&j.table, j.base, plan, &idx[a..b], a);
-            let todo: Vec<(usize, usize)> = ps.iter().zip(&now).filter(|(p, m)| p.2 && **m).map(|(p, _)| (p.0, p.1)).collect();
-            let end = todo.iter().map(|&(p, _)| plan.range(p)).map(|(o, l)| o + l).max().unwrap_or(0);
-            // SAFETY: as in `first_fill`: only the parts mapped now, under the guest-reader lock.
-            let src = unsafe { std::slice::from_raw_parts(j.base as *const u8, end as usize) };
-            detile_parts(plan, src, &todo, dst);
-            for (p, m) in ps.iter().zip(&now) {
-                if !(p.2 && *m) {
-                    dst[p.1..p.1 + plan.packed(p.0) as usize].fill(0);
-                    if p.2 {
-                        add(LATE_UNMAPPED, 1);
-                    }
+        });
+    }
+}
+
+/// The pieces the fill thread takes at once at most, when that many wait: the title's streaming
+/// hands over ~100 textures in one frame (~90 MiB), and one after another the last waited 20 ms
+/// with the frame's submission (2026-12-27).
+const FILL_TOGETHER: usize = 64;
+
+/// `DS_NATIVE_FILL_TOGETHER=0`: the pieces one after another, as before.
+fn fill_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_TOGETHER").ok().as_deref() != Some("0"))
+}
+
+/// One piece's bytes written (`filler`).
+fn fill_piece(j: FillJob) {
+    static SLOW: AtomicU64 = AtomicU64::new(0);
+    let t0 = std::time::Instant::now();
+    let (queued, mut locks, mut looks) = (j.at.elapsed(), std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let plan = &*j.plan;
+    let idx: Vec<usize> = j.parts.iter().map(|p| p.0).collect();
+    // SAFETY: `len` bytes of the staging ring the executor reserved for this piece: theirs
+    // until the submission of its copy, which waits for this job's write.
+    let dst = unsafe { std::slice::from_raw_parts_mut(j.dst as *mut u8, j.len) };
+    let mut a = 0;
+    while a < j.parts.len() {
+        let (mut b, mut held) = (a, 0u64);
+        while b < j.parts.len() && (b == a || held + plan.packed(j.parts[b].0) <= FILL_HOLD) {
+            held += plan.packed(j.parts[b].0);
+            b += 1;
+        }
+        let ps = &j.parts[a..b];
+        let t1 = std::time::Instant::now();
+        let _readers = crate::mem::GUEST_READERS.read();
+        let _at = ReaderAt::new(2);
+        let t2 = std::time::Instant::now();
+        let now = mapped_now_from(&j.table, j.base, plan, &idx[a..b], a);
+        locks += t2 - t1;
+        looks += t2.elapsed();
+        let todo: Vec<(usize, usize)> = ps.iter().zip(&now).filter(|(p, m)| p.2 && **m).map(|(p, _)| (p.0, p.1)).collect();
+        let end = todo.iter().map(|&(p, _)| plan.range(p)).map(|(o, l)| o + l).max().unwrap_or(0);
+        // SAFETY: as in `first_fill`: only the parts mapped now, under the guest-reader lock.
+        let src = unsafe { std::slice::from_raw_parts(j.base as *const u8, end as usize) };
+        detile_parts(plan, src, &todo, dst);
+        for (p, m) in ps.iter().zip(&now) {
+            if !(p.2 && *m) {
+                dst[p.1..p.1 + plan.packed(p.0) as usize].fill(0);
+                if p.2 {
+                    add(LATE_UNMAPPED, 1);
                 }
             }
-            a = b;
         }
-        add(FILLER_JOBS, 1);
-        add(FILLER_US, t0.elapsed().as_micros() as u64);
+        a = b;
+    }
+    add(FILLER_JOBS, 1);
+    let took = t0.elapsed();
+    add(FILLER_US, took.as_micros() as u64);
+    // (What a slow piece was made of, for the frames that waited for it: the first 2,000.)
+    if took + queued >= std::time::Duration::from_millis(8) && SLOW.fetch_add(1, Ordering::Relaxed) < 2000 {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        crate::info!("native textures: a slow fill: {} KiB in {} parts took {:.1} ms (the lock {:.1}, the mapping {:.1}) after {:.1} ms in the queue", j.len >> 10, j.parts.len(), ms(took), ms(locks), ms(looks), ms(queued));
     }
 }
 
@@ -733,7 +897,7 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
             let parts: Vec<(usize, usize, bool)> = offs.iter().zip(&mapped).map(|(&(p, off), &m)| (p, off, m)).collect();
             let regions: Vec<vk::BufferImageCopy> = offs.iter().map(|&(p, off)| plan.region(p, at + off as u64)).collect();
             ex.upload_regions(img, &regions)?;
-            let job = FillJob { base, plan: plan.clone(), parts, table, dst: ptr as usize, len, _write: write };
+            let job = FillJob { base, plan: plan.clone(), parts, table, dst: ptr as usize, len, at: std::time::Instant::now(), _write: write };
             tx.send(job).map_err(|_| "the fill thread is gone".to_string())?;
             bytes += len as u64;
             i = j;
@@ -744,6 +908,7 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
         let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
         {
             let _readers = crate::mem::GUEST_READERS.read();
+            let _at = ReaderAt::new(1);
             let mapped = mapped_now(&table, base, plan, &idx);
             let todo: Vec<(usize, usize)> = offs.iter().zip(&mapped).filter(|(_, m)| **m).map(|(o, _)| *o).collect();
             let end = todo.iter().map(|&(p, _)| plan.range(p)).map(|(o, l)| o + l).max().unwrap_or(0);
@@ -894,9 +1059,7 @@ fn hash_ahead(s: &mut Seen) {
         return;
     }
     let table = map_table(s.base, &s.plan, &todo);
-    let _readers = crate::mem::GUEST_READERS.read();
-    let mapped = mapped_now(&table, s.base, &s.plan, &todo);
-    let hs = hash_parts(s.base, &s.plan, &todo, &mapped);
+    let hs = Held::new(&table, s.base, &s.plan, &todo).hash();
     for (k, &i) in todo.iter().enumerate() {
         if hs[k] != UNMAPPED {
             s.hashes[i] = hs[k];
@@ -1080,6 +1243,7 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
         let all: Vec<usize> = (0..n).collect();
         let table = map_table(base, plan, &all);
         let _readers = crate::mem::GUEST_READERS.read();
+        let _at = ReaderAt::new(3);
         let mapped = mapped_now(&table, base, plan, &all);
         looked = vec![false; n];
         for i in 0..n {
@@ -1095,8 +1259,9 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
     }
     add(READ_PARTS, reads.len() as u64);
     let table = map_table(base, plan, &reads);
-    let readers = crate::mem::GUEST_READERS.read();
-    let mapped = mapped_now(&table, base, plan, &reads);
+    let mut held = Held::new(&table, base, plan, &reads);
+    let _at = ReaderAt::new(4);
+    let mapped = held.mapped.clone();
     // (The points before the whole: a write between the two shows in the points at the next look.)
     let mut unseen = Vec::new();
     if mode != 0 {
@@ -1107,7 +1272,8 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
             s.samples[i] = v;
         }
     }
-    let hs = hash_parts(base, plan, &reads, &mapped);
+    let hs = held.hash();
+    let mapped = held.mapped.clone();
     WHOLE_BYTES.fetch_add(reads.iter().zip(&mapped).filter(|(_, m)| **m).map(|(&i, _)| plan.range(i).1).sum(), Ordering::Relaxed);
     let kind = if block { 0 } else if depth { 1 } else if plan.range(0).1 >= CALM_PLAIN { 2 } else { 3 };
     for (_, &i) in reads.iter().enumerate().filter(|&(k, _)| mapped[k]) {
@@ -1155,13 +1321,40 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
     if up.is_empty() {
         return None;
     }
-    let (parts, len) = lay_out(plan, up.iter().copied());
+    let (mut parts, len) = lay_out(plan, up.iter().copied());
     let mut bytes = vec![0u8; len];
     let end = up.iter().map(|&i| plan.range(i)).map(|(o, l)| o + l).max().unwrap_or(0);
-    // SAFETY: as in `first_fill`.
-    let src = unsafe { std::slice::from_raw_parts(base as *const u8, end as usize) };
-    detile_parts(plan, src, &parts, &mut bytes);
-    drop(readers);
+    // (In pieces too; a part unmapped between two of them is left as one not mapped at the start.)
+    let at_of: Vec<usize> = up.iter().map(|i| reads.iter().position(|r| r == i).unwrap_or(0)).collect();
+    let mut gone = Vec::new();
+    let mut a = 0;
+    while a < parts.len() {
+        let (mut b, mut held_bytes) = (a, 0u64);
+        while b < parts.len() && (b == a || held_bytes + plan.packed(parts[b].0) <= read_hold()) {
+            held_bytes += plan.packed(parts[b].0);
+            b += 1;
+        }
+        let there: Vec<(usize, usize)> = (a..b).filter(|&k| held.mapped[at_of[k]]).map(|k| parts[k]).collect();
+        gone.extend((a..b).filter(|&k| !held.mapped[at_of[k]]).map(|k| parts[k].0));
+        // SAFETY: as in `first_fill`: only the parts mapped now are read, under the guest-reader lock.
+        let src = unsafe { std::slice::from_raw_parts(base as *const u8, end as usize) };
+        detile_parts(plan, src, &there, &mut bytes);
+        a = b;
+        if a < parts.len() {
+            held.pause();
+        }
+    }
+    drop(held);
+    if !gone.is_empty() {
+        parts.retain(|p| !gone.contains(&p.0));
+        for &i in &gone {
+            s.hashes[i] = UNMAPPED;
+        }
+        up.retain(|i| !gone.contains(i));
+        if parts.is_empty() {
+            return None;
+        }
+    }
     add(CHANGED, up.len() as u64);
     add(AGAIN_BYTES, len as u64);
     Some(Ready { key: j.key, generation: j.generation, parts, bytes })
@@ -1189,4 +1382,27 @@ pub fn apply(ex: &mut Exec, img: &NImage, plan: &Plan, r: &Ready) -> Result<(), 
     add(APPLIED, 1);
     add(APPLY_US, t0.elapsed().as_micros() as u64);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_in_pieces_is_the_hash_of_the_whole() {
+        let v: Vec<u8> = (0..300_007u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for n in [0, 7, 32, 4096, 65_536, 65_600, 300_007] {
+            let whole = hash(v.as_ptr() as u64, n);
+            for piece in [4096, 65_536, 1 << 20] {
+                let mut asked = 0;
+                let h = hash_between(v.as_ptr() as u64, n, piece, || {
+                    asked += 1;
+                    true
+                });
+                assert_eq!(h, Some(whole), "{n} bytes by {piece}");
+                assert_eq!(asked, n.saturating_sub(1) / piece, "{n} bytes by {piece}: pauses");
+            }
+        }
+        assert_eq!(hash_between(v.as_ptr() as u64, 65_600, 4096, || false), None);
+    }
 }

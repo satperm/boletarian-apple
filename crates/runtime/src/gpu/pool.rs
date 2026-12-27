@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Job {
     f: *const (dyn Fn(usize) + Sync + 'static),
     n: usize,
+    /// A frame waits for it (`urgent`): its helpers run it at the renderer's priority.
+    urgent: bool,
     next: AtomicUsize,
     done: AtomicUsize,
     finished: Mutex<bool>,
@@ -71,6 +73,18 @@ fn pool() -> &'static Pool {
     })
 }
 
+thread_local! {
+    /// Whether what this thread does now is urgent: a job it hands out is then, too.
+    static URGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread's jobs are waited for by a frame, from here on (the textures' fill thread).
+pub fn urgent() {
+    if crate::thread::raise_fill(true) {
+        URGENT.set(true);
+    }
+}
+
 fn helper() {
     let p = pool();
     loop {
@@ -87,6 +101,12 @@ fn helper() {
                 p.ready.wait(&mut q);
             }
         };
+        // (The other jobs, the texture checks' hashes among them, at the default priority: raised
+        // too, they took the performance cores from the title's own threads.)
+        if job.urgent != URGENT.get() {
+            crate::thread::raise_fill(job.urgent);
+            URGENT.set(job.urgent);
+        }
         job.work();
     }
 }
@@ -105,7 +125,7 @@ pub fn for_each(n: usize, f: &(dyn Fn(usize) + Sync)) {
     // SAFETY: lifetime erased; this function does not return before `done`
     // reaches `n`, and no index is run after that.
     let f: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(f as *const (dyn Fn(usize) + Sync)) };
-    let job = Arc::new(Job { f, n, next: AtomicUsize::new(0), done: AtomicUsize::new(0), finished: Mutex::new(false), cv: Condvar::new() });
+    let job = Arc::new(Job { f, n, urgent: URGENT.get(), next: AtomicUsize::new(0), done: AtomicUsize::new(0), finished: Mutex::new(false), cv: Condvar::new() });
     p.queue.lock().push_back(job.clone());
     p.ready.notify_all();
     job.work();

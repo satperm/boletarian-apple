@@ -461,6 +461,56 @@ pub fn note_since(kind: Kind, t0: std::time::Instant, what: impl FnOnce() -> Str
     note(kind, end.saturating_sub(us), end, || text);
 }
 
+/// Each long frame's memory work of the kernel (macOS): the pages it took out of the compressor and the page faults since
+/// the flip before, on a line of its own, from a thread of its own (the question takes a lock of the kernel's). Most long
+/// frames of a Mac with 24 GB have nothing of ours in them while 13 GB of the game's memory is compressed: this tells
+/// whether the title's threads were waiting for it (2026-12-27). `DS_HITCH_PAGING=0`: not asked.
+#[cfg(target_os = "macos")]
+fn paging(n: u64, hitch: bool) {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    unsafe extern "C" {
+        // (crates/vkmtl, desc.m.)
+        fn vkm_paging(out: *mut u64);
+    }
+    fn counts() -> [u64; 2] {
+        let mut c = [0u64; 2];
+        unsafe { vkm_paging(c.as_mut_ptr()) };
+        c
+    }
+    static TO: std::sync::OnceLock<Option<SyncSender<(u64, bool)>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| {
+        if std::env::var("DS_HITCH_PAGING").ok().as_deref() == Some("0") {
+            return None;
+        }
+        let (tx, rx) = sync_channel::<(u64, bool)>(8);
+        std::thread::Builder::new()
+            .name("hitch-paging".into())
+            .spawn(move || {
+                let (mut last, mut frames, mut sum) = (counts(), 0u64, [0u64; 2]);
+                while let Ok((n, hitch)) = rx.recv() {
+                    let now = counts();
+                    // (The kernel's counts are 32 bits wide.)
+                    let d: [u64; 2] = std::array::from_fn(|k| (now[k] as u32).wrapping_sub(last[k] as u32) as u64);
+                    last = now;
+                    if hitch {
+                        let usual = |k: usize| sum[k] as f64 / frames.max(1) as f64;
+                        crate::info!("hitch paging: flip {n}: {} pages out of the compressor, {} page faults (usual frames {:.0} and {:.0})", d[0], d[1], usual(0), usual(1));
+                    } else {
+                        frames += 1;
+                        for k in 0..2 {
+                            sum[k] += d[k];
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(to) = to {
+        let _ = to.try_send((n, hitch));
+    }
+}
+
 /// A presented flip (`pacing::note_flip`): flip `n` shown at `us`. A frame
 /// half again as long as the median of the last 60 and at least a vblank
 /// over it is a hitch: logged with the work that overlapped it (from a
@@ -491,6 +541,8 @@ pub fn flip(n: u64, us: u64) {
     s.pending.push_back(Pending { n, start: prev, end: us, median, hitch });
     #[cfg(target_os = "macos")]
     crate::native_rt::htrace::flip(n, prev, us, median, hitch);
+    #[cfg(target_os = "macos")]
+    paging(n, hitch);
     take_pending(&mut s);
     if !hitch {
         return;

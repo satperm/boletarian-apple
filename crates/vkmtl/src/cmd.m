@@ -98,6 +98,25 @@ VKAPI_ATTR void VKAPI_CALL vkm_FreeCommandBuffers(VkDevice dv, VkCommandPool poo
     }
 }
 
+// Whether this command buffer's allocator, `ab` bytes now, is to be made anew: it keeps what its largest recording took
+// (a level's load, a crowd) and never gives it back: 197 -> 491 MiB in 96 minutes on a 24 GB Mac (2026-12-27). So: once
+// it is well over what its first 200 recordings took, and one every 5 s at the most, as the new one's memory has to be found.
+// `VKM_ALLOC_RENEW=0`: kept, as before.
+_Atomic long vkm_mem_renewed;
+static BOOL alloc_renew(VkmCmd *__unsafe_unretained c, long ab) {
+    static int use = -1;
+    static _Atomic long last;
+    if (use < 0) use = !(getenv("VKM_ALLOC_RENEW") && !strcmp(getenv("VKM_ALLOC_RENEW"), "0"));
+    if (c->allocBegun < 200) {
+        c->allocBegun++;
+        if (ab > c->allocUsual) c->allocUsual = ab;
+        return NO;
+    }
+    if (!use || ab <= c->allocUsual * 3 / 2 + (2 << 20)) return NO;
+    long now = (long)vkm_now_ms(), was = last;
+    return now - was > 5000 && atomic_compare_exchange_strong(&last, &was, now);
+}
+
 // (The objects a recording function is given and those behind the handles live as long as the call: neither kept nor let go
 // around it, a tenth of the recording thread.)
 #pragma clang attribute push(__attribute__((objc_externally_retained)), apply_to = any(function))
@@ -109,6 +128,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_BeginCommandBuffer(VkCommandBuffer cb, const 
     long ab = (long)c.allocator.allocatedSize;
     vkm_mem_allocs += ab - c->allocBytes;
     c->allocBytes = ab;
+    if (alloc_renew(c, ab)) {
+        id<MTL4CommandAllocator> grown = c.allocator, fresh = [d.dev newCommandAllocator];
+        if (fresh) {
+            c.allocator = fresh;
+            vkm_mem_allocs -= ab, vkm_mem_renewed++;
+            c->allocBytes = c->allocUsual = 0, c->allocBegun = 0;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [grown reset]; }); // (its memory given back there)
+        }
+    }
     [c.allocator reset];
     c.segs = nil;
     c.cb = [d.dev newCommandBuffer];
@@ -755,7 +783,7 @@ static id<MTL4ComputeCommandEncoder> pre_dispatch(VkmCmd *c) {
     if (c->encTxt) [c->encTxt appendFormat:@"%@", c.pipe.name];
     vkm_push_upload(c);
     prof_alt = alt_of(c.pipe);
-    [e setComputePipelineState:prof_alt ? c.pipe.alts[prof_alt - 1] : c.pipe.cps];
+    [e setComputePipelineState:prof_alt ? c.pipe.alts[prof_alt - 1] : cps_of(c.pipe)];
     return e;
 }
 

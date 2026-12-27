@@ -43,6 +43,8 @@ typedef struct VkmDsKey {
     uint8_t push[256];
     BOOL pushDirty;
     long allocBytes; // its allocator's size as last seen (`vkm_mem_report`)
+    long allocUsual; // the most its first recordings took (`alloc_renew`)
+    int allocBegun; // recordings begun with this allocator, up to 200
     uint64_t addrs[31]; // the argument table's addresses as recorded
 
     // Rendering.
