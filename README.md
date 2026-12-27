@@ -89,7 +89,7 @@ played from the start on two Macs (M3 Max with 36 GB, M5 Pro with 24 GB). A full
 4. Click **Play**.
 
 The first start takes a while, once, with its progress shown: the game's code is translated and compiled (about 5 minutes
-on an M3 Max), then the shaders are prepared (15-20 minutes). Later starts go straight to the game.
+on an M3 Max), then the shaders are prepared (20-25 minutes). Later starts go straight to the game.
 
 Settings, saves and prepared files are in `~/Library/Application Support/Boletarian Apple`. The launcher's **Saves…** window
 backs saves up and restores them. A backup is also made before every start.

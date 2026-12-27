@@ -1663,6 +1663,10 @@ impl Submitter {
                             } else {
                                 waits
                             };
+                            #[cfg(target_os = "macos")]
+                            if unsafe { device.get_semaphore_counter_value(sem) }.is_ok_and(|c| c + 1 >= value) {
+                                gfx::FEED_DRY[value as usize % 64].store(value, Ordering::Relaxed);
+                            }
                             let ws: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
                             let wv: Vec<u64> = waits.iter().map(|w| w.1).collect();
                             let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
@@ -2898,6 +2902,16 @@ pub struct Exec {
     /// and end around every draw was ~9,800 rendering instances a frame at the gate, and around
     /// each indirect draw's guard pass and records' copies ~6,500 a heavy flip.
     batch: Option<gfx::Batch>,
+    /// `Stats::draws` and `Stats::dispatches` at the last submission, and what those not done yet may take the GPU, us (`feed_gpu`).
+    fed: (u64, u64),
+    feeding: VecDeque<(u64, u64)>,
+    /// The passes recorded since the last submission.
+    fed_passes: u32,
+    /// Lane 0's submissions of many passes, looked at once done: did they find the GPU without work (`FEED_DRY`)? The score they give,
+    /// and the flip until which submissions are ended early at a pass's start (`feed_gpu`).
+    feed_watch: VecDeque<u64>,
+    feed_score: u32,
+    feed_until: u64,
     /// The next draw writes memory (its stages store): the batch it joins ends after it, so that no
     /// later draw's copies or guard pass are recorded before it (set by the caller).
     pub draw_writes: bool,
@@ -3148,7 +3162,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, lean_next: false, draw_cull: None, draw_late: false, guard_trust: GuardTrust::default(), mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_title: false, draw_apart: false, clear_next: Vec::new(), lazy: Vec::new(), lazy_tag: 0, lazy_armed: Vec::new(), dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), scatter: None, free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_progs: [0; 10], sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, lean_next: false, draw_cull: None, draw_late: false, guard_trust: GuardTrust::default(), mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_title: false, draw_apart: false, clear_next: Vec::new(), lazy: Vec::new(), lazy_tag: 0, lazy_armed: Vec::new(), dirty_site: 0, marks_open: Vec::new(), cp_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), retire_fn_pending: Vec::new(), retire_fn_queue: VecDeque::new(), scatter: None, free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, fed: (0, 0), feeding: VecDeque::new(), fed_passes: 0, feed_watch: VecDeque::new(), feed_score: 0, feed_until: 0, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_progs: [0; 10], sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -4612,6 +4626,7 @@ impl Exec {
     /// instance and its draws.
     fn end_pass(&mut self, cb: vk::CommandBuffer) {
         if let Some(mut b) = self.batch.take() {
+            self.fed_passes += 1;
             self.batch_guard_table(&mut b);
             if let Some(b) = self.hand_batch(cb, b) {
                 self.record_batch(cb, b);
@@ -5141,6 +5156,18 @@ impl Exec {
         let Some(cb) = self.cb.take() else { return Ok(()) };
         let t0 = Instant::now();
         self.dirty = false;
+        // (A serial profile of 1-1: 4,857 draws 7 ms, 1,197 dispatches 26 ms.)
+        let now = (self.stats.draws, self.stats.dispatches);
+        if self.lane == 0 {
+            if self.feeding.len() >= 64 {
+                self.feeding.pop_front();
+            }
+            self.feeding.push_back((self.value + 1, (now.0 - self.fed.0) * 3 / 2 + (now.1 - self.fed.1) * 20));
+            #[cfg(target_os = "macos")]
+            self.feed_look();
+        }
+        self.fed = now;
+        self.fed_passes = 0;
         let slot = self.cb_slot.take();
         if let (Some(s), Some((pool, _))) = (slot, self.tq) {
             unsafe { self.rc.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 2 * s + 1) };

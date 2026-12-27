@@ -231,9 +231,10 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     // 1,200 s and graphics 355 s, NATIVE-FINDINGS.md: in thousandths of the whole.)
     // (The kept variants' part: ~9,000 variants of a player's play at ~0.9 s each compiled,
     // about a tenth of a cold preparation.)
-    // (On the Macs of 2026-12-26 compute took 570-620 s, graphics 350-470 s, the pairs about 60 s.)
+    // (On the Macs of 2026-12-26 compute took 570-620 s, graphics 350-470 s, the pairs about 60 s; on the 27th, with
+    // the known variants, 532, 420, 419 and 67 s.)
     let (w_cs, w_gfx, w_kept, w_pairs) = match (do_cs, do_gfx, do_kept, do_pairs) {
-        (true, true, true, true) => (505, 310, 120, 65),
+        (true, true, true, true) => (370, 290, 290, 50),
         (true, true, true, false) => (600, 370, 30, 0),
         (true, true, false, true) => (570, 360, 0, 70),
         (true, true, false, false) => (610, 390, 0, 0),
@@ -261,6 +262,7 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     }
     if do_kept && !stopped() {
         PROGRESS.cur_w.store(w_kept, Ordering::Relaxed);
+        keep_known_gfx(&bundles);
         prepare_kept(&f, &store, part, threads);
         if !stopped() {
             PROGRESS.part_done();
@@ -359,7 +361,8 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
 /// Apple's compiler fell over (37 on an M5 Pro; the Phalanx's death then stopped the game for 26 s
 /// while two of its effects compiled, 2026-12-26) and marked itself done; made once more, only
 /// what is missing is compiled. 3: the compute variants known from play (`keep_known`).
-const PAIRS: u32 = 3;
+/// 4: the graphics ones too (`keep_known_gfx`).
+const PAIRS: u32 = 4;
 
 /// The launcher's check for the native renderer (`--translation-fingerprint`): the device, its
 /// driver, the preparation's key and its pipelines' form, as `prepared.txt` names them.
@@ -495,17 +498,45 @@ fn stopped() -> bool {
     PROGRESS.stop.load(Ordering::Relaxed)
 }
 
-/// The jobs that failed beside others, each once more and alone (`prepare_compute`).
-fn once_more(what: &str, again: &Mutex<Vec<usize>>, job: &dyn Fn(usize, bool)) {
-    let mut v = std::mem::take(&mut *again.lock().unwrap_or_else(|e| e.into_inner()));
+/// The jobs that failed beside others, made once more: `AGAIN_THREADS` at a time, then those that failed again one at a
+/// time. When Apple's compiler service ends with an abort, all it had at work is lost, the biggest programs first in the
+/// row: one at a time, 20-35 s each, 45 of them took over 20 minutes on a Mac without Apple's developer tools (M3 Max,
+/// 2026-12-27). `DS_NATIVE_PREPARE_AGAIN=1`: one at a time at once, as before.
+fn once_more(what: &str, again: &Mutex<Vec<usize>>, job: &(dyn Fn(usize, bool) + Sync)) {
+    let take = || std::mem::take(&mut *again.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut v = take();
     if v.is_empty() {
         return;
     }
     v.sort_unstable();
     let t = Instant::now();
-    v.iter().for_each(|&i| job(i, true));
-    crate::info!("native prepare: {} {what} that failed made once more, one at a time, in {:.1} s", v.len(), t.elapsed().as_secs_f64());
+    let n = v.len();
+    let threads = std::env::var("DS_NATIVE_PREPARE_AGAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(AGAIN_THREADS);
+    if threads > 1 && n > 1 {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(n) {
+                s.spawn(|| {
+                    while let Some(&i) = v.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if stopped() {
+                            break;
+                        }
+                        job(i, false);
+                    }
+                });
+            }
+        });
+        v = take();
+        v.sort_unstable();
+        crate::info!("native prepare: {n} {what} that failed made once more, {threads} at a time, in {:.1} s: {} failed again", t.elapsed().as_secs_f64(), v.len());
+    }
+    let (n, t) = (v.len(), Instant::now());
+    v.iter().take_while(|_| !stopped()).for_each(|&i| job(i, true));
+    crate::info!("native prepare: {n} {what} that failed made once more, one at a time, in {:.1} s", t.elapsed().as_secs_f64());
 }
+
+/// Four at a time hold no more than some 10 GB of the compiler's memory.
+const AGAIN_THREADS: usize = 4;
 
 /// Runs `job` for each of `n` jobs (the biggest first) on `threads` workers, taken by memory
 /// (`Gate`; `size`: a job's program words), the progress every 10 s through `line`.
@@ -974,6 +1005,70 @@ fn keep_known(progs: &[LibCs]) {
         kept += 1;
     }
     crate::info!("native prepare: {kept} compute variants known from play kept for this library, {unknown} of programs it does not have");
+}
+
+/// The graphics variants that play is known to ask for (`gfx-variants.txt`: the stages' identities with the classes of
+/// their images, the targets' formats and the fixed state; no code of the game's), kept as `keep_known`'s are. The
+/// materials' pairs (`pairprep`) have the passes' states but not these forms: a new player's first benchmark made
+/// 5,200 of them beside play and left 5,000 draws out meanwhile (M3 Max, 2026-12-27).
+/// `DS_NATIVE_PREPARE_GFX_KNOWN=0`: not kept, as before.
+fn keep_known_gfx(bundles: &[::native::shaderlib::Bundle]) {
+    if std::env::var("DS_NATIVE_PREPARE_GFX_KNOWN").ok().as_deref() == Some("0") {
+        return;
+    }
+    let known = known_gfx();
+    let want: HashSet<u64> = known.iter().flat_map(|v| match v {
+        super::prep::Variant::Gfx { vs, ps, .. } => [Some(*vs), *ps],
+        _ => [None, None],
+    }).flatten().collect();
+    let mut have: HashSet<u64> = HashSet::new();
+    for b in bundles {
+        for i in 0..b.programs.len() {
+            if let Some(s) = super::pairprep::stage(b, i)
+                && want.contains(&s.id)
+                && have.insert(s.id)
+            {
+                super::prep::keep_program(s.id, if s.kind == ::native::shaderlib::Kind::Pixel { 1 } else { 2 }, s.exe, s.user_sgprs, &s.words);
+            }
+        }
+    }
+    let (mut kept, mut unknown) = (0, 0);
+    for v in &known {
+        let super::prep::Variant::Gfx { vs, ps, .. } = v else { continue };
+        if have.contains(vs) && ps.is_none_or(|p| have.contains(&p)) {
+            super::prep::note(v);
+            kept += 1;
+        } else {
+            unknown += 1;
+        }
+    }
+    crate::info!("native prepare: {kept} graphics variants known from play kept for this library, {unknown} of programs it does not have");
+}
+
+/// `gfx-variants.txt` read: `t` and `c` lines are the tails and the class lists by number, then a line a pair of stages
+/// with its variants, each the vertex classes', the pixel classes' and the tail's number.
+fn known_gfx() -> Vec<super::prep::Variant> {
+    const KNOWN: &str = include_str!("gfx-variants.txt");
+    let (mut tails, mut classes, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    for l in KNOWN.lines() {
+        if let Some(t) = l.strip_prefix("t ") {
+            tails.push(t);
+        } else if let Some(c) = l.strip_prefix("c ") {
+            classes.push(c);
+        } else if let Some((vs, r)) = l.split_once(' ')
+            && let Some((ps, r)) = r.split_once(' ')
+        {
+            for x in r.split(' ') {
+                let n: Vec<usize> = x.split(',').filter_map(|n| n.parse().ok()).collect();
+                if let [v, p, t] = n[..]
+                    && let (Some(v), Some(p), Some(t)) = (classes.get(v), classes.get(p), tails.get(t))
+                {
+                    out.extend(super::prep::decode(&format!("g {vs} {ps} {v} {p} {t}")));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The pipeline variants play made and kept (`prep::variants`, built at every game's start on the

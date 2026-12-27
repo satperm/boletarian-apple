@@ -114,12 +114,12 @@ impl State {
     }
 }
 
-struct Stage {
-    kind: Kind,
-    words: Vec<u32>,
-    user_sgprs: u16,
-    exe: bool,
-    id: u64,
+pub(super) struct Stage {
+    pub(super) kind: Kind,
+    pub(super) words: Vec<u32>,
+    pub(super) user_sgprs: u16,
+    pub(super) exe: bool,
+    pub(super) id: u64,
     object: Vec<u8>,
 }
 
@@ -301,7 +301,7 @@ pub(super) fn prepare(
 }
 
 /// Program `i` of bundle `b` as a graphics stage.
-fn stage(b: &Bundle, i: usize) -> Option<Stage> {
+pub(super) fn stage(b: &Bundle, i: usize) -> Option<Stage> {
     let p = b.programs.get(i)?;
     let o = Object::parse(&p.object)?;
     let kind = o.kind();

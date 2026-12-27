@@ -1373,6 +1373,12 @@ pub fn request_tex_remake() {
     TEX_REMAKE.store(true, Ordering::Relaxed);
 }
 
+/// `DS_NATIVE_SMALL_SLABS=0`: a Mac with little memory drains its slabs from the same holes on as any other.
+fn small_slabs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SMALL_SLABS").ok().as_deref() != Some("0"))
+}
+
 /// `DS_NATIVE_SLAB_DRAIN=0`: no slab drained but under pressure (macOS).
 fn slab_drain_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1403,10 +1409,13 @@ const PRESSURE_MEMORY_MIB: u64 = 4096;
 /// and came back, 60% of them within 4 s, 89% within 30 s, each unbind and bind 0.25-1 ms of a
 /// stalled GPU there: NATIVE-FINDINGS.md 2026-12-16.)
 /// On macOS the mirror's pages are the title's own memory, wired for the GPU while bound: on a Mac
-/// with less than 32 GB every 60 flips after 600; for a minute after the GPU was refused memory every 15 after 60.
+/// with less than 32 GB every 60 flips after 600; for a minute after the GPU was refused memory every 15 after 60;
+/// while the system has little left to give (`memory_tight`) every 30 after 240, before a refusal and not after it.
 fn mirror_rounds() -> (u64, u64) {
     if ::native::gpu::refused_within(60e3) {
         (15, 60)
+    } else if ::native::gpu::small_mac() && memory_tight() {
+        (30, 240)
     } else if !VRAM_PRESSURE.load(Ordering::Relaxed) && ::native::gpu::small_mac() {
         (60, 600)
     } else if !VRAM_PRESSURE.load(Ordering::Relaxed) {
@@ -1416,6 +1425,27 @@ fn mirror_rounds() -> (u64, u64) {
     } else {
         (15, 120)
     }
+}
+/// Whether the Mac has under `DS_NATIVE_TIGHT_PCT` (10) per cent of its memory left to give (`kern.memorystatus_level`, which falls
+/// long before the system's own pressure level says so), asked at most once a second. 0: never.
+fn memory_tight() -> bool {
+    static PCT: OnceLock<u32> = OnceLock::new();
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static TIGHT: AtomicBool = AtomicBool::new(false);
+    static T0: OnceLock<Instant> = OnceLock::new();
+    let pct = *PCT.get_or_init(|| std::env::var("DS_NATIVE_TIGHT_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(10));
+    let s = T0.get_or_init(Instant::now).elapsed().as_secs() + 1;
+    if pct > 0 && AT.swap(s, Ordering::Relaxed) != s {
+        let l = crate::playerbench::memory_left();
+        let now = l > 0 && l < pct;
+        if TIGHT.swap(now, Ordering::Relaxed) != now {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+                crate::info!("native exec: the Mac has {l} % of its memory left: pages the GPU leaves alone are given back {}", if now { "sooner" } else { "as before" });
+            }
+        }
+    }
+    TIGHT.load(Ordering::Relaxed)
 }
 /// `DS_NATIVE_MIRROR_PACE=<every>/<keep>` (diagnosis): the mirror's trim every that many flips,
 /// giving back blocks the walk has not touched for `keep` flips, whatever the memory says (a fast
@@ -3500,6 +3530,14 @@ fn prebuild_on() -> bool {
 fn prep_last_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PREP_LAST").ok().as_deref() != Some("0"))
+}
+
+/// With no record of a last run (a player's first), the kept variants wait for their programs too: since the
+/// preparation knows 33,459 of them for every level, all made at the start held 400 MB for levels not entered
+/// (2026-12-27). `DS_NATIVE_PREP_FIRST=1`: all at the start, as before.
+fn prep_first_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_PREP_FIRST").ok().as_deref() != Some("1"))
 }
 
 /// The kept graphics variants held as the compute ones are (`prep_last_on`): a variant whose
@@ -22156,7 +22194,9 @@ impl Run {
                         self.stats.last_drain = self.flips;
                         let lx = self.k.sync();
                         let used = lx.ex.images.slab_used();
-                        if lx.ex.images.slab_bytes.saturating_sub(used) >= (512 << 20) + used / 8 {
+                        // (A Mac with little memory: from half of that on. 608 of 2,368 MiB stood free in an hour's test, 2026-12-27.)
+                        let floor = if ::native::gpu::small_mac() && small_slabs_on() { (256 << 20) + used / 16 } else { (512 << 20) + used / 8 };
+                        if lx.ex.images.slab_bytes.saturating_sub(used) >= floor {
                             lx.img.evict_slabs(&mut lx.ex, 300, 32 << 20, 16);
                         }
                     }
@@ -24659,9 +24699,9 @@ impl Lister {
             _ => (a, b),
         });
         crate::info!("native prep: {lc} of the {lt} kept compute variants are of programs the last run made ({} programs)", last.len());
-        let hold = prep_last_on() && !last.is_empty();
+        let hold = prep_last_on() && (!last.is_empty() || prep_first_held());
         let last_gfx = super::prep::last_made_gfx();
-        let hold_gfx = prep_last_gfx_on() && !last_gfx.is_empty();
+        let hold_gfx = prep_last_gfx_on() && (!last_gfx.is_empty() || prep_first_held());
         let Some(pb) = self.prebuild.as_mut() else { return };
         let (mut nc, mut ng, mut held, mut held_gfx, mut sent) = (0u64, 0u64, 0u64, 0u64, 0u64);
         for v in vars {

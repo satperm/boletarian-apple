@@ -1366,16 +1366,32 @@ impl Exec {
     /// recorded to its end.
     #[cfg(target_os = "macos")]
     fn feed_gpu(&mut self) -> Result<(), String> {
-        let every = feed();
-        if every == 0 || !self.defer || self.lane != 0 || self.batch.as_ref().is_none_or(|b| b.draws.len() < every || b.draws.len() % every != 0) {
+        let (every, keep) = (feed(), feed_keep());
+        if every == 0 || !self.defer || self.lane != 0 {
+            return Ok(());
+        }
+        let Some(n) = self.batch.as_ref().map(|b| b.draws.len()) else { return Ok(()) };
+        // (`feed_keep`: at a new pass's first draw too, once `feed_passes` passes were recorded since the last submission. The title
+        // draws 1-1's G-buffer with five and six targets in turns, passes of a few draws here, and what came before it went with
+        // them: the GPU stood idle for 0.55 ms a frame, 2026-12-27. In the middle of a pass it costs more than it gives: its
+        // targets are stored and loaded again.)
+        let first = keep > 0 && n == 1 && self.fed_passes >= feed_passes() && (self.flip_now < self.feed_until || !feed_auto());
+        if !first && (n < every || n % every != 0) {
             return Ok(());
         }
         // SAFETY: the executor's own timeline.
         let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
-        if done.saturating_add(1) < self.value {
+        if first {
+            while self.feeding.front().is_some_and(|f| f.0 <= done) {
+                self.feeding.pop_front();
+            }
+            if self.feeding.iter().map(|f| f.1).sum::<u64>() > keep {
+                return Ok(());
+            }
+        } else if done.saturating_add(1) < self.value {
             return Ok(());
         }
-        vkmtl::sublog_note(b'f', self.value + 1, every as u64);
+        vkmtl::sublog_note(b'f', self.value + 1, n as u64);
         self.flush()
     }
 
@@ -1608,6 +1624,62 @@ fn feed() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let n = *N.get_or_init(|| std::env::var("DS_NATIVE_FEED").ok().and_then(|v| v.parse().ok()).unwrap_or(100));
     if super::lead() { n } else { 0 }
+}
+
+/// The last submission of lane 0, by its value, that found the GPU with no work left when it was handed to it.
+#[cfg(target_os = "macos")]
+pub(super) static FEED_DRY: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+#[cfg(target_os = "macos")]
+impl Exec {
+    /// At a submission's end: whether those of many passes find the GPU without work. When about a third of them do, submissions are
+    /// ended early at a pass's start (`feed_gpu`) for the next 600 flips, then it is looked at anew. At 1-1 two thirds do and it gives 2.2 %; at 4-1
+    /// hardly one does and the same cuts cost 1.4 % (2026-12-27).
+    pub(super) fn feed_look(&mut self) {
+        if feed_keep() == 0 && crate::gpu::phase_val("feedk").is_none() || self.flip_now < self.feed_until {
+            self.feed_watch.clear();
+            return;
+        }
+        // SAFETY: the executor's own timeline.
+        let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        while let Some(v) = self.feed_watch.front().copied().filter(|&v| v <= done) {
+            self.feed_watch.pop_front();
+            let dry = FEED_DRY[v as usize % 64].load(std::sync::atomic::Ordering::Relaxed) == v;
+            self.feed_score = if dry { self.feed_score + 7 } else { self.feed_score.saturating_sub(3) };
+            if self.feed_score >= 56 {
+                (self.feed_score, self.feed_until) = (0, self.flip_now + 600);
+                vkmtl::sublog_note(b'a', self.flip_now, 1);
+            }
+        }
+        if self.fed_passes >= feed_passes() && self.feed_watch.len() < 32 {
+            self.feed_watch.push_back(self.value + 1);
+        }
+    }
+}
+
+/// `DS_NATIVE_FEED_AUTO=0`: ended early always, not only where it pays (`Exec::feed_look`).
+#[cfg(target_os = "macos")]
+fn feed_auto() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FEED_AUTO").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_FEED_PASSES`: how many passes a submission has at least before one is ended at a pass's start.
+#[cfg(target_os = "macos")]
+fn feed_passes() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_FEED_PASSES").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+}
+
+/// `DS_NATIVE_FEED_KEEP=<n>` (3000; in blocks of one run `DS_NATIVE_AB=feedk`): with how much work left at most (us, by the count of draws and
+/// dispatches of the submissions not done) the GPU is about to run dry, the draws since the last one counted (`Exec::feed_gpu`). 0: the draws of the open pass alone, one submission left.
+#[cfg(target_os = "macos")]
+fn feed_keep() -> u64 {
+    if let Some(v) = crate::gpu::phase_val("feedk") {
+        return v as u64;
+    }
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_FEED_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(3000))
 }
 
 #[cfg(target_os = "macos")]

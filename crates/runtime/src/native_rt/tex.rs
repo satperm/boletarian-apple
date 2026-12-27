@@ -545,6 +545,8 @@ fn sample(a: u64, n: usize) -> u64 {
 /// Bytes read whole by the checks, points' looks, parts they found changed, changes only a whole
 /// read found (in `audit` mode, or by a calm texture's rare one), and the last report's time.
 static WHOLE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The same by why: [block compressed, depth, other from 4 MiB on, other] x [its turn, points, told].
+static WHOLE_WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static LOOKS: AtomicU64 = AtomicU64::new(0);
 static LOOK_HITS: AtomicU64 = AtomicU64::new(0);
 static LOOK_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -558,7 +560,9 @@ fn calm_report() {
         None => *l = Some((now, b, us)),
         Some((t, b0, us0)) if now - t >= std::time::Duration::from_secs(30) => {
             let s = (now - t).as_secs_f64();
+            let why = |k: usize| [0, 1, 2].map(|w| WHOLE_WHY[k * 3 + w].load(Ordering::Relaxed) >> 20);
             crate::info!("native textures: checks: {:.0} MiB a second read whole, the thread {:.1} % busy; {} looks at points, {} parts changed there, {} changes only a whole read found", (b - b0) as f64 / 1048576.0 / s, (us - us0) as f64 / 1e4 / s, LOOKS.load(Ordering::Relaxed), LOOK_HITS.load(Ordering::Relaxed), LOOK_MISSES.load(Ordering::Relaxed));
+            crate::info!("native textures: read whole since the start, MiB by why (its turn, points, told): block {:?}, depth {:?}, large {:?}, other {:?}", why(0), why(1), why(2), why(3));
             *l = Some((now, b, us));
         }
         _ => {}
@@ -1105,6 +1109,11 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
     }
     let hs = hash_parts(base, plan, &reads, &mapped);
     WHOLE_BYTES.fetch_add(reads.iter().zip(&mapped).filter(|(_, m)| **m).map(|(&i, _)| plan.range(i).1).sum(), Ordering::Relaxed);
+    let kind = if block { 0 } else if depth { 1 } else if plan.range(0).1 >= CALM_PLAIN { 2 } else { 3 };
+    for (_, &i) in reads.iter().enumerate().filter(|&(k, _)| mapped[k]) {
+        let why = if written(i) { 2 } else if every { 0 } else { 1 };
+        WHOLE_WHY[kind * 3 + why].fetch_add(plan.range(i).1, Ordering::Relaxed);
+    }
     // (A part that shows makes the next turn read the whole texture: only a change no part shows is missed.)
     let shown = unseen.iter().any(|&(k, same)| !same && real(s.hashes[reads[k]])) || !ranges.is_empty() || whole;
     for (k, same) in unseen {

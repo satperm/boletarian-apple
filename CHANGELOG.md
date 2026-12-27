@@ -2,6 +2,19 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.7
+
+- A little faster where the graphics chip is the limit: about 2 to 3 % in 1-1 (54-55 FPS at 1080p on an M3 Max with 30 GPU cores, 53-54
+  before), under 1 % in 1-4, no difference elsewhere. Two causes: the graphics chip stood idle for part of a frame while a long list of short
+  passes was still being written down, and images once marked as written by shaders lost Metal's compression for good.
+- A new player's first session is as smooth as the later ones. The preparation did not know which forms the game asks some of its
+  drawing shaders in: about 5,000 were made during the first play, objects were missing for a moment until theirs was ready, and
+  the benchmark ran at 57 FPS instead of 58.4 with twice the long frames (82, now 36). They are now prepared too. The launcher asks for it
+  after the update: about two and a half minutes, once (a new installation: three minutes more).
+- The first preparation is much shorter on Macs without Apple's developer tools. When Apple's compiler ran out of room it dropped some 40 of the
+  biggest shaders at once, and those were compiled again one at a time, a quarter of an hour or more; now four at a time, about four minutes.
+- Macs with 24 GB: memory set aside for images is packed together sooner, about 75 MB less of it lies empty.
+
 ## 0.1.6
 
 - Macs with 24 GB: memory held for the graphics chip no longer grows through a session. Every page of the game's memory that the

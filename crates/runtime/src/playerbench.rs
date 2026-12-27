@@ -222,6 +222,11 @@ static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
 static DONE: Mutex<Vec<Done>> = Mutex::new(Vec::new());
 static START: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 
+/// How much of its memory the Mac has left to give, in per cent (0 elsewhere).
+pub fn memory_left() -> u32 {
+    sys::memory_left()
+}
+
 /// A flip shown at `us` (process time).
 pub fn note_flip(us: u64) {
     if MEASURING.load(Relaxed) {
@@ -495,6 +500,11 @@ mod sys {
         sysctl::<[u64; 4]>(c"vm.swapusage")[2]
     }
 
+    /// How much of its memory the Mac has left to give, in per cent.
+    pub fn memory_left() -> u32 {
+        sysctl::<u32>(c"kern.memorystatus_level")
+    }
+
     /// Memory pressure: 1 normal, 2 warning, 4 critical.
     pub fn pressure() -> u32 {
         sysctl::<u32>(c"kern.memorystatus_vm_pressure_level")
@@ -515,6 +525,9 @@ mod sys {
 
 #[cfg(not(target_os = "macos"))]
 mod sys {
+    pub fn memory_left() -> u32 {
+        0
+    }
     pub fn usage() -> (u64, u64, u64) {
         (0, 0, 0)
     }

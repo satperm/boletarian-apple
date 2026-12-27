@@ -3,6 +3,12 @@
 //! is then stored in 2-4 times the time and read in 2-5 times (M3 Max, 2026-12-23). An image is made
 //! without both (`NImage::lean`) unless it has needed them before or it is about to be written so; one that turns out to need them is made again with
 //! its content (`Reg::unlean`). `DS_NATIVE_LEAN=0`: every image with both, as before.
+//!
+//! A need is forgotten: the title gives the same address and shape to other uses in other levels, and
+//! needs kept for good over levels and sessions left ever fewer images compressed (1-1 with the file of
+//! months of play: 18.8 ms a frame, with none: 18.5, 2026-12-27). What sessions before needed is not
+//! used, and an image made again `FORGET` after its last need is tried without, until it has needed
+//! them `TRIES` times. `DS_NATIVE_LEAN_KEPT=1`: kept for good, as before.
 
 use crate::gpu::images::ImageKey;
 use std::collections::HashMap;
@@ -10,6 +16,9 @@ use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
 type Shape = (i32, u32, u32, u32, u32);
+
+const FORGET: std::time::Duration = std::time::Duration::from_secs(60);
+const TRIES: u32 = 3;
 
 #[derive(Default)]
 struct Table {
@@ -19,12 +28,19 @@ struct Table {
     /// not seen before goes by the most of them: were one enough, every level played would leave
     /// fewer images compressed.
     of: HashMap<Shape, [u32; 2]>,
+    /// When an address and shape needed them last, and how many times it was found to (`FORGET`).
+    needed: HashMap<(u64, Shape), (std::time::Instant, u32)>,
     file: Option<std::fs::File>,
 }
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cfg!(target_os = "macos") && std::env::var("DS_NATIVE_LEAN").ok().as_deref() != Some("0"))
+}
+
+fn kept() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var("DS_NATIVE_LEAN_KEPT").ok().as_deref() == Some("1"))
 }
 
 /// Images with a storage T# registered need them, used or not (`DS_NATIVE_LEAN=ts`).
@@ -39,7 +55,7 @@ fn table() -> &'static Mutex<Table> {
         let path = super::native_cache().join(if by_ts() { "image-needs.txt" } else { "image-needs2.txt" });
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let mut t = Table::default();
-        for l in text.lines() {
+        for l in text.lines().filter(|_| kept()) {
             let v: Vec<u64> = l.split_whitespace().filter_map(|x| x.strip_prefix("0x").map_or_else(|| x.parse().ok(), |h| u64::from_str_radix(h, 16).ok())).collect();
             let [need, base, f, w, h, layers, levels] = v[..] else { continue };
             let s = (f as i32, w as u32, h as u32, layers as u32, levels as u32);
@@ -76,7 +92,8 @@ pub fn lean(k: &ImageKey) -> bool {
     let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
     let s = shape(k);
     if let Some(&need) = t.at.get(&(k.base, s)) {
-        return !need;
+        let old = need && !kept() && t.needed.get(&(k.base, s)).is_some_and(|&(at, n)| n < TRIES && at.elapsed() >= FORGET);
+        return !need || old;
     }
     t.at.insert((k.base, s), false);
     write(&mut t, k, false);
@@ -94,6 +111,13 @@ pub fn note_need(k: &ImageKey) {
     let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
     let s = shape(k);
     let was = t.at.insert((k.base, s), true);
+    let now = std::time::Instant::now();
+    let e = t.needed.entry((k.base, s)).or_insert((now, 0));
+    // (Found again: a need after `FORGET` without one. Those of one stretch of use count once.)
+    if e.1 == 0 || e.0.elapsed() >= FORGET {
+        e.1 += 1;
+    }
+    e.0 = now;
     if was != Some(true) {
         let n = t.of.entry(s).or_default();
         n[0] += 1;
