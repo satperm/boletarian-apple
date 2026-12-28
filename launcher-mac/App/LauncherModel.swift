@@ -66,6 +66,8 @@ final class LauncherModel: ObservableObject {
     var saves: SaveStore { SaveStore(layout: layout) }
     /// The first start's work is still ahead.
     var firstStart: Bool { native == .absent || shadersReady == false }
+    /// The native game is there, but made by an earlier version of the app.
+    var rebuild: Bool { native == .absent && FileManager.default.fileExists(atPath: layout.library.path) }
 
     // MARK: Settings and the game folder
 

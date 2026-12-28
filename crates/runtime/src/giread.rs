@@ -79,6 +79,7 @@ pub extern "C" fn pairs_hook(regs: *const u64, _arg: u32) {
     if !guest_readable(list, 0x1004) || !guest_readable(scene, 0x60) {
         return;
     }
+    SCENE.store(scene, Ordering::Relaxed);
     let p = list as *mut u32;
     let count = unsafe { p.read_volatile() };
     seen(2, || format!("{count} collision pairs"));
@@ -153,6 +154,35 @@ pub extern "C" fn pairs_hook(regs: *const u64, _arg: u32) {
         note(2, || format!("{} of {count:#x} collision pairs lead nowhere, the first {i}: {id:#x}: left out; the list at {list:#x} starts {words:x?}{}{label}", n - kept, ::native::gpu::alias_story(list).map(|s| format!("; {s}")).unwrap_or_default()));
         unsafe { p.write_volatile(kept as u32) };
     }
+}
+
+/// The render scene last seen by `pairs_hook`: one of two (a frame each), 0xF0 bytes apart.
+static SCENE: AtomicU64 = AtomicU64::new(0);
+
+/// `DS_TEST_SCENE=<every frames>` (a test): the lengths of the render scene's lists, to see what
+/// grows with the levels loaded. Once a frame on the title's main thread.
+pub fn log_scene() {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static N: AtomicU64 = AtomicU64::new(0);
+    let every = *EVERY.get_or_init(|| std::env::var("DS_TEST_SCENE").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let scene = SCENE.load(Ordering::Relaxed);
+    if every == 0 || scene == 0 || N.fetch_add(1, Ordering::Relaxed) % every != 0 {
+        return;
+    }
+    let rd = |a: u64| if a & 7 == 0 && crate::gpu::cp::guest_readable(a, 8) { unsafe { (a as *const u64).read_volatile() } } else { 0 };
+    let mut out = String::new();
+    for k in 0..30u64 {
+        let (a, b) = (rd(scene + 8 * k), rd(scene + 8 * k + 8));
+        if a > 0x1_0000_0000 && b >= a && b - a < 64 << 20 {
+            out += &format!(" +{:#x}:{}", 8 * k, b - a);
+        } else if a < 0x1_0000_0000 && a != 0 {
+            out += &format!(" +{:#x}={a}", 8 * k);
+        }
+    }
+    // (The groups in use, and the last.)
+    let t = rd(scene + 0x50);
+    let used: Vec<u64> = (0..256).filter(|&g| { let x = rd(t + 8 * g); x > 0x1_0000_0000 && rd(x + 0xb0) != 0 }).collect();
+    crate::info!("the render scene:{out}; {} groups, the last {:?}", used.len(), used.last());
 }
 
 /// Status line (empty while nothing bad was met).

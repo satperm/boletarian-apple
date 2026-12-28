@@ -15,6 +15,8 @@ pub mod drawring;
 pub mod frameprobe;
 pub mod slotcensus;
 pub mod hitch;
+#[cfg(target_os = "macos")]
+pub mod pagemap;
 pub mod runprobe;
 pub mod smalltrack;
 /// Run-time switches for A/B measurements within one run (`tune <name>

@@ -296,6 +296,22 @@ static void fake_oom(void) {
     if (at > 0 && t > at && t < at + len) oom_note();
 }
 
+// A submission the GPU began 40 ms or more after it was handed over, or worked on for as long: a line, at most one in 50 ms.
+// The longest frames of a long play on a 24 GB Mac (100-490 ms, 2026-12-27) were waits for a GPU that had 20-30 ms of work
+// in them: this tells a late start (the kernel getting its memory ready, or a wait for another queue) from slow work.
+// (`VKM_SLOW_SUBMIT=0`: none.)
+static void slow_submission(double handed, double start, double end) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("VKM_SLOW_SUBMIT") && !strcmp(getenv("VKM_SLOW_SUBMIT"), "0"));
+    if (!on || start <= 0 || (start - handed < 40 && end - start < 40)) return;
+    static _Atomic double last;
+    static atomic_int n;
+    double now = host_ms();
+    if (now - atomic_load(&last) < 50 || atomic_fetch_add(&n, 1) > 4000) return;
+    atomic_store(&last, now);
+    vkm_log("vkmtl: a slow submission: handed over %.0f ms ago, begun by the GPU %.0f ms after that, done in %.0f ms (memory pressure %d)", now - handed, start - handed, end - start, pressure());
+}
+
 extern _Atomic int vkm_phase; // (cmd.m)
 static void commit(id<MTL4CommandQueue> q, NSMutableArray<id<MTL4CommandBuffer>> *cbs) {
     if (!cbs.count) return;
@@ -311,8 +327,10 @@ static void commit(id<MTL4CommandQueue> q, NSMutableArray<id<MTL4CommandBuffer>>
         sub = atomic_fetch_add(&subs, 1) + 1;
         fprintf(sl, "C\t%p\t%lu\t%llu\t%.4f\t%d\n", q, (unsigned long)cbs.count, sub, host_ms(), vkm_phase);
     }
+    double handed = host_ms();
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         if (fb.error) vkm_submission_failed(fb.error, "a submission");
+        slow_submission(handed, fb.GPUStartTime * 1e3, fb.GPUEndTime * 1e3);
         fake_oom();
         if (sl) fprintf(sl, "F\t%llu\t%.4f\t%.4f\t%.4f\n", sub, fb.GPUStartTime * 1e3, fb.GPUEndTime * 1e3, host_ms());
         if (prof) vkm_prof_resolve(prof);

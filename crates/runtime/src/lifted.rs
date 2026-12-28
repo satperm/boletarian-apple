@@ -63,7 +63,62 @@ extern "C" fn host_unresolved_call(index: u64, args: *const u64, ret: u64) -> u6
 
 extern "C" fn host_fatal(what: *const c_char) {
     let s = unsafe { CStr::from_ptr(what) }.to_string_lossy().into_owned();
-    fatal(&s)
+    let at = state();
+    crate::error!("lifted: {at}");
+    // (The end of a game being played, as a fault's: a report beside the log, the player told, the GPU's work ended. Before
+    // 2026-12-28 the process was just gone: the title's own stop, "Out of Memory, Requesting ...", left no report.
+    // `DS_STOP_REPORT=0`: as then.)
+    if std::env::var("DS_STOP_REPORT").is_ok_and(|v| v.trim() == "0") {
+        fatal(&s)
+    }
+    let said = crate::hle::kernel::fs::last_said();
+    crate::fatal_report(&format!("FATAL the title stopped itself, or its code cannot go on: {s}\n  the title's last message:\n{said}  the thread: {at}\n"));
+    crate::fatal_exit(30, "the title stopped")
+}
+
+/// `DS_TEST_FAULT=3` with a script's `print "dsport-test: stop"`: the title's own stop, for a look at its report.
+pub fn test_stop() {
+    if std::env::var("DS_TEST_FAULT").is_ok_and(|v| v == "3") {
+        host_fatal(c"lifted: a test stop".as_ptr());
+    }
+}
+
+/// Whether the bytes before `v` (inside the image) can be a call's.
+fn behind_call(v: u64) -> bool {
+    // SAFETY: the image stays mapped and readable.
+    let b = |k: u64| unsafe { std::ptr::read_volatile((v - k) as *const u8) };
+    b(5) == 0xe8 || [2, 3, 4, 6, 7].iter().any(|&k| b(k) == 0xff)
+}
+
+/// The calling thread's guest registers and the return addresses on its guest stack (words that point behind a call in the
+/// title's code, innermost first; some may be left from calls already over), for the end of a game: a check of the title's
+/// own that failed names only itself.
+fn state() -> String {
+    const NAMES: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    let Some(l) = L.get() else { return "no context".into() };
+    let c = unsafe { (l.ctx)() } as *const u64;
+    if c.is_null() {
+        return "no context".into();
+    }
+    // SAFETY: the context begins with the sixteen registers in this order (the lifter's `Ctx`).
+    let r: [u64; 16] = std::array::from_fn(|i| unsafe { std::ptr::read_volatile(c.add(i)) });
+    let mut s: String = NAMES.iter().zip(&r).map(|(n, v)| format!("{n} {v:#x} ")).collect();
+    s += "stack:";
+    let (mut a, mut n) = (r[4] & !7, 0);
+    for _ in 0..4096 {
+        if n == 40 || !crate::mem::readable(a, 8) {
+            break;
+        }
+        let v = unsafe { std::ptr::read_volatile(a as *const u64) };
+        if let Some(o) = crate::loader::module_at(v).map(|m| v - m.base).filter(|&o| o > 8)
+            && behind_call(v)
+        {
+            s += &format!(" {o:#x}");
+            n += 1;
+        }
+        a += 8;
+    }
+    s
 }
 
 extern "C" fn host_log(what: *const c_char) {

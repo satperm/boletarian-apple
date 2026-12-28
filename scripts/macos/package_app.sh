@@ -21,6 +21,12 @@ app="dist/Boletarian Apple.app"; c="$app/Contents"
 rm -rf "$app"; mkdir -p "$c/MacOS" "$c/Resources/licenses"
 install -m 755 "$launcher" "$c/MacOS/boletarian-apple"; install -m 755 "$exe" "$c/MacOS/dsport"
 strip -x "$c/MacOS/dsport" 2>/dev/null || true
+# (The compiler leaves paths of the builder's home folder in panic messages: letters of the same number instead, before the
+# signature. Nothing reads them.)
+for f in "$c/MacOS/dsport" "$c/MacOS/boletarian-apple"; do
+  H="$HOME" LC_ALL=C perl -0777 -pi -e '$h = $ENV{H}; $x = "/Users/" . ("x" x (length($h) - 7)); s/\Q$h\E(?=\/)/$x/g if length($h) > 8' "$f"
+done
+if LC_ALL=C grep -a -q "$HOME/" "$c/MacOS/dsport" "$c/MacOS/boletarian-apple"; then echo "the builder's home folder is named in the app"; exit 1; fi
 cp -R "$kit" "$c/Resources/native"
 cp LICENSE "$c/Resources/licenses/LICENSE.txt"; cp THIRD_PARTY.md THIRD_PARTY_NOTICES.txt "$c/Resources/licenses/"
 cp launcher-mac/LICENSE-GPL-2.0.txt lifter/licenses/*.txt "$c/Resources/licenses/"

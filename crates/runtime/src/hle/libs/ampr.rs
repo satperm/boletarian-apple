@@ -461,6 +461,10 @@ struct GsState {
 }
 
 fn read_into(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32> {
+    crate::gpu::pagemap::overwritten(0, dest, size, || read_into_(file_id, dest, size, offset))
+}
+
+fn read_into_(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32> {
     let f = file(file_id).ok_or(EBADF)?;
     if offset.checked_add(size).is_none_or(|e| e > f.size) {
         crate::warn!("apr: read of {} [{offset:#x}+{size:#x}] past end of file ({:#x})", f.path, f.size);
@@ -531,8 +535,26 @@ fn compare(value: u64, reference: u64, cmp: u8, bits: u32) -> bool {
     }
 }
 
+/// `DS_TEST_IO_DELAY=<ms>:<one in>` (a test): a submission of reads now and then held for up to that
+/// long, by chance, as the disk does to them on a Mac short of memory.
+fn test_io_delay(id: u64) {
+    static HOW: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let Some((ms, one_in)) = *HOW.get_or_init(|| {
+        let v = std::env::var("DS_TEST_IO_DELAY").ok()?;
+        let (a, b) = v.split_once(':')?;
+        crate::warn!("DS_TEST_IO_DELAY={v}: reads held by chance (a test)");
+        Some((a.parse().ok()?, b.parse().ok()?))
+    }) else { return };
+    let mut x = (id + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 29;
+    if x % one_in.max(1) == 0 {
+        std::thread::sleep(std::time::Duration::from_micros((x >> 20) % (ms.max(1) * 1000)));
+    }
+}
+
 /// Runs one submission. Returns (result, failing record offset).
 fn execute(s: &Submission) -> (i32, u32) {
+    test_io_delay(s.id as u64);
     let r = &s.records;
     let mut pos = 0usize;
     let mut gs = GsState::default();

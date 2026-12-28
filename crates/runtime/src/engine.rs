@@ -65,6 +65,17 @@ pub fn tracking() -> Option<u64> {
 /// The per-MiB table's address once found (it does not move).
 static TABLE: AtomicU64 = AtomicU64::new(0);
 
+/// The page allocator's own memory (its tracking structure to the end of the per-MiB table), once
+/// found: no GPU work of the title's writes there.
+pub fn tracking_span() -> Option<(u64, u64)> {
+    let mut t = TABLE.load(Ordering::Relaxed);
+    if t == 0 {
+        t = tracking()? + MIB_TABLE;
+        TABLE.store(t, Ordering::Relaxed);
+    }
+    Some((t - MIB_TABLE, t + MIB_ENTRIES))
+}
+
 /// The engine allocator owning the MiB of `addr` (its ID; 0: none or not
 /// known).
 #[inline]

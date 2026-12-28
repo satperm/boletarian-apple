@@ -190,6 +190,10 @@ FILE *vkm_enc_log(void) {
 static void enc_put(VkmCmd *c, const char *w) {
     if (c->encTxt) [c->encTxt appendFormat:@" %s", w];
 }
+// (A copy, a fill or an update by its size, right behind its `.`.)
+static void enc_put_n(VkmCmd *c, const char *what, uint64_t n) {
+    if (c->encTxt) [c->encTxt appendFormat:@"%s%llu", what, n];
+}
 
 void vkm_end_compute(VkmCmd *c) {
     if (c->pend.count) vkm_flush_passes(c);
@@ -497,6 +501,7 @@ static void cmd_CopyBuffer_impl(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, 
     uint64_t sb, db;
     id<MTLBuffer> s = vkm_buffer_mtl(VKM_GET(VkmBuffer, src), &sb), d = vkm_buffer_mtl(VKM_GET(VkmBuffer, dst), &db);
     id<MTL4ComputeCommandEncoder> e = vkm_cenc(c);
+    enc_put_n(c, n > 1 ? "copies" : "copy", n ? r[0].size : 0);
     if (vkm_copy_stats())
         for (uint32_t i = 0; i < n; i++) vkm_copy_note([@"buffer " stringByAppendingString:size_class(r[i].size)], r[i].size);
     for (uint32_t i = 0; i < n; i++)
@@ -526,6 +531,7 @@ static void cmd_FillBuffer_impl(VkCommandBuffer cb, VkBuffer dst, VkDeviceSize o
     uint64_t base;
     id<MTLBuffer> m = vkm_buffer_mtl(b, &base);
     id<MTL4ComputeCommandEncoder> e = vkm_cenc(c);
+    enc_put_n(c, "fill", size);
     uint8_t b0 = value & 0xFF;
     if (vkm_copy_stats()) vkm_copy_note([(value == b0 * 0x01010101u ? @"fill " : @"fill words ") stringByAppendingString:size_class(size)], size);
     if (value == b0 * 0x01010101u) {
@@ -558,6 +564,7 @@ static void cmd_UpdateBuffer_impl(VkCommandBuffer cb, VkBuffer dst, VkDeviceSize
     memcpy(vkm_ring(c, size, &rb, &ro), data, size);
     id<MTLBuffer> m = vkm_buffer_mtl(VKM_GET(VkmBuffer, dst), &base);
     [vkm_cenc(c) copyFromBuffer:rb sourceOffset:ro toBuffer:m destinationOffset:base + off size:size];
+    enc_put_n(c, "update", size);
     // (`VKM_UPDATE_TWICE=1`, a measurement: each update's copy made twice, the picture the same:
     // the FPS lost is the updates' cost in the stream.)
     static int twice = -1;
@@ -619,6 +626,13 @@ BOOL vkm_ab(const char *w) {
     });
     int p = vkm_phase;
     return p > 0 && (NSUInteger)p <= sets.count && [sets[p - 1] containsObject:@(w)];
+}
+// (`2cs<8 digits of its name>` of `vkm_ab`, diagnosis: such a program dispatched twice, one beside the other: what it costs, where
+// leaving it out would break the frame. For programs that write the same words each time.)
+static BOOL twice(VkmCmd *__unsafe_unretained c) {
+    char w[16];
+    snprintf(w, sizeof w, "2%.10s", c.pipe.name.UTF8String ?: "");
+    return vkm_ab(w);
 }
 static inline NSUInteger alt_of(VkmPipeline *__unsafe_unretained p) {
     return !alt_on || !p.alts ? 0 : alt_on == 1 ? 1 : alt_on == 3 ? (vkm_phase != 0) : vkm_presents % (p.alts.count + 1);
@@ -792,6 +806,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint3
     VkmCmd *__unsafe_unretained c = VKM_GET(VkmCmd, cb);
     if (!c.pipe || !x || !y || !z) return;
     [pre_dispatch(c) dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:c.pipe.local];
+    if (vkm_phase && twice(c)) [c.cenc dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:c.pipe.local];
     if (split_on() || prof_pipe(c.pipe)) vkm_end_compute(c);
     if (prof_pipe(c.pipe)) vkm_prof_end(c, prof_at, prof_alt ? [c.pipe.name stringByAppendingFormat:@"/%lu", (unsigned long)prof_alt] : c.pipe.name);
 }
@@ -809,6 +824,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer 
     if (ind < 0) ind = getenv("VKM_BAR_IND") ? atoi(getenv("VKM_BAR_IND")) : 0;
     if (ind == 1 || (ind == 2 && last_pipe != (__bridge void *)c.pipe)) c->pbar = YES;
     [pre_dispatch(c) dispatchThreadgroupsWithIndirectBuffer:vkm_buffer_address(VKM_GET(VkmBuffer, b)) + off threadsPerThreadgroup:c.pipe.local];
+    if (vkm_phase && twice(c)) [c.cenc dispatchThreadgroupsWithIndirectBuffer:vkm_buffer_address(VKM_GET(VkmBuffer, b)) + off threadsPerThreadgroup:c.pipe.local];
     if (split_on() || prof_pipe(c.pipe)) vkm_end_compute(c);
     if (prof_pipe(c.pipe)) vkm_prof_end(c, prof_at, prof_alt ? [c.pipe.name stringByAppendingFormat:@"/%lu", (unsigned long)prof_alt] : c.pipe.name);
 }

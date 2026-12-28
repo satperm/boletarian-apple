@@ -42,7 +42,72 @@ fn choose_addr(st: &MemState, hint: u64, size: u64, align: u64, flags: i32) -> R
     #[cfg(target_os = "macos")]
     let hint = if (mem::HOST_HOLE.0..mem::HOST_HOLE.1).contains(&hint) { 0 } else { hint };
     let start = if hint >= mem::GUEST_BASE { hint } else { mem::MMAP_BASE };
-    st.find_free(start, size, align, mem::GUEST_END).ok_or(ENOMEM)
+    // (macOS: only 27 GiB lie between the title's modules and the system's hole. The title takes a
+    // little more address space with every level load, as the console's is endless: after 50 to 70
+    // loads new blocks went past the hole, outside the executor's window, the GPU work on them was
+    // left out, the frustum culls' masks among it, and the title crashed on what it then read
+    // (2026-12-28). Once that place is full, the 4 GiB behind the modules, inside the window.)
+    #[cfg(target_os = "macos")]
+    if start < mem::HOST_HOLE.0 {
+        let low = || low_room().then(|| st.find_free(mem::MODULE_ROOM, size, align, mem::MODULE_END)).flatten();
+        // (The big blocks, the start's and a level's 120 to 160 MiB, there first: they were what found
+        // no hole left between the small ones, with 6 GiB free in pieces. Not those that would lie
+        // below `PROGS_END`: the title's first blocks keep their addresses, by which its TAA,
+        // composite and output pass are known (`shadow::POST_PROGS`): moved, there was no frame
+        // interpolation and no MetalFX.)
+        let main = st.find_free(start, size, align, main_end());
+        let big = size >= BIG && hint < mem::GUEST_BASE && main.is_none_or(|a| a >= PROGS_END);
+        if let Some(a) = big.then(low).flatten().or(main) {
+            return Ok(a);
+        }
+        if let Some(a) = low() {
+            note_place("behind the modules", a, size);
+            return Ok(a);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let start = if start < mem::HOST_HOLE.0 { mem::HOST_HOLE.1 } else { start };
+    let a = st.find_free(start, size, align, mem::GUEST_END).ok_or(ENOMEM)?;
+    #[cfg(target_os = "macos")]
+    if a >= mem::HOST_HOLE.1 {
+        note_place("PAST the GPU's window (its GPU work is left out)", a, size);
+    }
+    Ok(a)
+}
+
+/// A mapping this big goes behind the modules first, unless its place is below `PROGS_END` (`choose_addr`).
+#[cfg(target_os = "macos")]
+const BIG: u64 = 64 << 20;
+#[cfg(target_os = "macos")]
+const PROGS_END: u64 = mem::MMAP_BASE + 0x2000_0000;
+
+/// `DS_ADDR_LOW=0`: no mappings behind the modules (the place before 2026-12-28).
+#[cfg(target_os = "macos")]
+fn low_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_ADDR_LOW").ok().as_deref() != Some("0"))
+}
+
+/// Where the usual place ends: the system's hole. `DS_TEST_ADDR_END=<hex>` (a test): earlier, as
+/// after many level loads.
+#[cfg(target_os = "macos")]
+fn main_end() -> u64 {
+    static END: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *END.get_or_init(|| {
+        let v = std::env::var("DS_TEST_ADDR_END").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        v.filter(|a| (mem::MMAP_BASE..mem::HOST_HOLE.0).contains(a)).unwrap_or(mem::HOST_HOLE.0)
+    })
+}
+
+/// A mapping outside the usual place, logged: the first 8 of each kind, then every 256th.
+#[cfg(target_os = "macos")]
+fn note_place(what: &'static str, a: u64, size: u64) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let n = N[(a >= mem::HOST_HOLE.1) as usize].fetch_add(1, Relaxed);
+    if n < 8 || n % 256 == 0 {
+        crate::info!("mem: address space: {size:#x} bytes at {a:#x}, {what} ({} so far)", n + 1);
+    }
 }
 
 fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind, phys: u64, align: u64, name: &str) -> i32 {
@@ -59,6 +124,7 @@ fn map_common(addr_io: *mut u64, len: u64, prot: i32, flags: i32, kind: VmaKind,
     match st.map(addr, len, kind, prot as u32, phys, 0, name) {
         Ok(a) => {
             unsafe { *addr_io = a };
+            mem::map_log(|| format!("m {a:x} {len:x} {align:x} {hint:x} {flags:x} {kind:?}"));
             crate::debug!("map {:?} {:#x}+{:#x} prot={:#x} flags={:#x} phys={:#x} '{}'", kind, a, len, prot, flags, phys, name);
 
             0

@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var model: LauncherModel!
     private var window: NSWindow?
     private var direct = false
+    private var quitWhenDone = false
     private var quitAfterStop = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -39,7 +40,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let arguments = CommandLine.arguments
         if arguments.contains("--benchmark") || arguments.contains("--prepare") {
             showWindow()
-            whenChecked { [weak self] in arguments.contains("--benchmark") ? self?.model.runBenchmark() : self?.model.prepare() }
+            // --quit: the launcher ends with the work, its status that of the work (2: it could not begin). A script need not guess.
+            quitWhenDone = arguments.contains("--quit")
+            whenChecked { [weak self] in
+                guard let self else { return }
+                let benchmark = arguments.contains("--benchmark")
+                if self.quitWhenDone && !(benchmark ? self.model.canBenchmark : self.model.canPlay) {
+                    FileHandle.standardError.write(Data(("not begun: " + (self.model.gameProblem ?? "the native game or the shaders are not ready") + "\n").utf8))
+                    exit(2)
+                }
+                benchmark ? self.model.runBenchmark() : self.model.prepare()
+            }
             return
         }
         // ⌥ (Option) at open shows the window even when it is turned off.
@@ -67,6 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func gameEnded(_ status: Int32) {
+        if quitWhenDone { exit(status == 0 ? 0 : 1) }
         if quitAfterStop {
             NSApp.reply(toApplicationShouldTerminate: true)
             return

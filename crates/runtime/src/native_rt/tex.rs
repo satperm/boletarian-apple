@@ -548,6 +548,27 @@ const CALM_MAX: u64 = 256;
 /// Depth never is: 1-1's 80 stored shadow maps change in places the points do not show.
 const CALM_PLAIN: u64 = 4 << 20;
 const CALM_MAX_PLAIN: u64 = 64;
+/// A block compressed texture found the same by two whole reads `CALM_MAX` checks apart is read whole more and more
+/// rarely, up to this many checks (about 70 s of frames). In 2,521 changes the points did not show, of two days of play
+/// and tests, none came later than the tenth calm read; and each round of such reads took all the bound textures' guest
+/// memory, 2-3 GB that nothing else touches, back out of the compressor of a Mac with 24 GB (2026-12-28).
+/// `DS_NATIVE_TEX_CALM_MAX=256`: as before.
+fn calm_most() -> u64 {
+    static M: OnceLock<u64> = OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS_NATIVE_TEX_CALM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(4096))
+}
+
+/// Checks until a texture's next whole read, after `calm` of them that found nothing.
+fn next_after(calm: u32, block: bool) -> u64 {
+    let n = 8u64 << (2 * calm.saturating_sub(CALM_AFTER)).min(16);
+    if !block {
+        n.min(CALM_MAX_PLAIN)
+    } else if calm <= CALM_AFTER + 4 {
+        n.min(CALM_MAX)
+    } else {
+        (CALM_MAX << (calm - CALM_AFTER - 4).min(16)).min(calm_most().max(CALM_MAX))
+    }
+}
 
 fn calm_mode() -> u8 {
     static M: OnceLock<u8> = OnceLock::new();
@@ -628,11 +649,43 @@ fn read_hold() -> u64 {
     *H.get_or_init(|| if std::env::var("DS_NATIVE_TEX_YIELD").ok().as_deref() == Some("0") { u64::MAX } else { READ_HOLD })
 }
 
+/// A long read of guest memory: the lock for all of it, or its own range alone (`mem::RangeRead`).
+enum Reads {
+    All(parking_lot::RwLockReadGuard<'static, ()>),
+    Range(crate::mem::RangeRead),
+}
+
+impl Reads {
+    /// For the parts `parts` of the texture at `base`, no others.
+    /// `why`: what `DS_PAGE_WHO` counts it as.
+    fn new(why: usize, base: u64, plan: &Plan, parts: &[usize]) -> Reads {
+        if crate::mem::reading_by_range() {
+            let ends = parts.iter().map(|&i| plan.range(i));
+            let (start, end) = ends.fold((u64::MAX, 0), |(s, e), (o, l)| (s.min(o), e.max(o + l)));
+            crate::gpu::pagemap::touch(why, base + start.min(end), end - start.min(end));
+            Reads::Range(crate::mem::RangeRead::new(base + start.min(end), base + end))
+        } else {
+            Reads::All(crate::mem::GUEST_READERS.read())
+        }
+    }
+
+    /// Whoever waits to change the mapping goes first; whether anyone may have.
+    fn pause(&mut self) -> bool {
+        match self {
+            Reads::All(l) => {
+                parking_lot::RwLockReadGuard::bump(l);
+                true
+            }
+            Reads::Range(r) => r.yielded(),
+        }
+    }
+}
+
 /// The guest-reader lock over a texture's parts, let go for a moment between pieces when a change of the
 /// mapping waits for it; the parts mapped are looked at again then (`mapped`: a part once found
 /// unmapped stays so).
 struct Held<'a> {
-    lock: parking_lot::RwLockReadGuard<'static, ()>,
+    lock: Reads,
     table: &'a Table,
     base: u64,
     plan: &'a Plan,
@@ -644,7 +697,7 @@ struct Held<'a> {
 
 impl<'a> Held<'a> {
     fn new(table: &'a Table, base: u64, plan: &'a Plan, parts: &'a [usize]) -> Held<'a> {
-        let lock = crate::mem::GUEST_READERS.read();
+        let lock = Reads::new(4, base, plan, parts);
         let mapped = mapped_now(table, base, plan, parts);
         Held { lock, table, base, plan, parts, mapped, seen: table.g0 }
     }
@@ -654,7 +707,9 @@ impl<'a> Held<'a> {
         if read_hold() == u64::MAX {
             return;
         }
-        parking_lot::RwLockReadGuard::bump(&mut self.lock);
+        if !self.lock.pause() {
+            return;
+        }
         // (From one piece to the next, not from the check's start: the title gives memory back in
         // dozens of small parts, the list of changes no longer reached back, and asking the system
         // about the whole texture after each part cost 2-3 ms with the next one waiting: 50-75 ms
@@ -781,7 +836,7 @@ fn fill_piece(j: FillJob) {
         }
         let ps = &j.parts[a..b];
         let t1 = std::time::Instant::now();
-        let _readers = crate::mem::GUEST_READERS.read();
+        let _readers = Reads::new(2, j.base, plan, &idx[a..b]);
         let _at = ReaderAt::new(2);
         let t2 = std::time::Instant::now();
         let now = mapped_now_from(&j.table, j.base, plan, &idx[a..b], a);
@@ -1242,7 +1297,7 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
     if turn && !every {
         let all: Vec<usize> = (0..n).collect();
         let table = map_table(base, plan, &all);
-        let _readers = crate::mem::GUEST_READERS.read();
+        let _readers = Reads::new(5, base, plan, &all);
         let _at = ReaderAt::new(3);
         let mapped = mapped_now(&table, base, plan, &all);
         looked = vec![false; n];
@@ -1316,7 +1371,7 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
         (s.calm, s.next_whole) = (0, s.checks);
     } else if every {
         s.calm += 1;
-        s.next_whole = s.checks + (8u64 << (2 * s.calm.saturating_sub(CALM_AFTER)).min(16)).min(if block { CALM_MAX } else { CALM_MAX_PLAIN });
+        s.next_whole = s.checks + next_after(s.calm, block);
     }
     if up.is_empty() {
         return None;
@@ -1387,6 +1442,13 @@ pub fn apply(ex: &mut Exec, img: &NImage, plan: &Plan, r: &Ready) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_reads_grow_rare_only_after_two_long_waits() {
+        let at: Vec<u64> = (7..19).map(|c| next_after(c, true)).collect();
+        assert_eq!(at, [8, 8, 32, 128, 256, 256, 512, 1024, 2048, 4096, 4096, 4096]);
+        assert_eq!((next_after(9, false), next_after(40, false), next_after(400, true)), (32, 64, 4096));
+    }
 
     #[test]
     fn a_hash_in_pieces_is_the_hash_of_the_whole() {

@@ -7027,6 +7027,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             _ => {}
                         }
                     }
+                    super::shadow::test_stall(b'g');
                     let waited = tw.elapsed();
                     let seen = super::shadow::hand_clock_ns();
                     let ta = Instant::now();
@@ -12244,6 +12245,7 @@ impl Front {
             *ALONE_WALKED.lock().entry(self.queue).or_insert(0) += 1;
         }
         self.ops_hint.insert(self.queue, self.ops.len());
+        self.ops_why();
         let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes, more: super::shadow::more_handed() };
         self.stats.subs += 1;
         if self.exact && hold_frame() && !continuous() {
@@ -12253,6 +12255,31 @@ impl Front {
         let ts = Instant::now();
         self.send_sub(sub);
         self.stats.ns_send += ts.elapsed().as_nanos() as u64;
+    }
+
+    /// `DS_NATIVE_DEP_WHY` (diagnosis): a submission's ops in order, a line of each kind.
+    fn ops_why(&self) {
+        if !dep_why_on() {
+            return;
+        }
+        for op in &self.ops {
+            let t = match op {
+                Op::Dispatch(d) => format!("dispatch {:016x}{}", d.prog.hash, if let Groups::Indirect(a) = d.groups { format!(" ind {a:x}") } else { String::new() }) + &format!("{}{}", if d.gpu.is_empty() { String::new() } else { format!(" gpu {:x?}", d.gpu) }, if d.own_loads.is_empty() { String::new() } else { format!(" own {:x?}", d.own_loads) }),
+                Op::Draw(_) => "draw".into(),
+                Op::Barrier => "barrier".into(),
+                Op::BarrierAb => "barrier-ab".into(),
+                Op::Write { addr, data, wd } => format!("write {addr:x} {} {:x?} {wd}", data.len(), &data[..data.len().min(4)]),
+                Op::Wait { addr, reference, .. } => format!("wait {addr:x} {reference:x}"),
+                Op::Fill { addr, bytes, value } => format!("fill {addr:x} {bytes:x} {value:x}"),
+                Op::Copy { src, dst, bytes } => format!("copy {src:x} {dst:x} {bytes:x}"),
+                Op::Upload(v) => format!("upload {}", v.len()),
+                Op::Take(v, _) => format!("take {}", v.len()),
+                Op::FastClear(_) => "fastclear".into(),
+                Op::ImageFill { base, .. } => format!("imagefill {base:x}"),
+                _ => continue,
+            };
+            crate::info!("op: {:x} {t}", self.queue);
+        }
     }
 
     /// `stream_ops`: a large submission's ops sent to the executor while the walk is still on it,
@@ -12267,6 +12294,7 @@ impl Front {
         }
         self.flush_takes();
         self.ops_hint.insert(self.queue, self.ops.len());
+        self.ops_why();
         let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: std::mem::take(&mut self.upload_bytes), more: true };
         self.stretch_start = 0;
         self.stats.streamed += 1;
@@ -12921,6 +12949,45 @@ impl Front {
         self.exact || (continuous() && (alone() || self.flips >= check_from()) && !self.paused)
     }
 
+    /// Whether a dispatch writes the title's page allocator's own memory (`engine::tracking_span`),
+    /// which no work of the title's means to: its tables were given back and hold the title's own
+    /// lists by the time they are read. Left out: such a write broke the allocator's lists and the
+    /// title stopped itself at the next level's load (2026-12-28, the 51st load of a run in a loop).
+    /// Each is logged with where its words came from. `DS_NATIVE_ALLOC_GUARD=0`: written as before
+    /// (logged still).
+    fn hits_allocator(&self, pre: &super::shadow::PreRec, prog: &Prog) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let Some((lo, hi)) = crate::engine::tracking_span() else { return false };
+        let Some(&(r, b, n)) = pre.srcs.ranges.iter().find(|&&(r, b, n)| b < hi && b.saturating_add(n) > lo && n > 0 && prog.plan.resources.get(r).is_some_and(|x| x.written)) else { return false };
+        let on = *ON.get_or_init(|| !std::env::var("DS_NATIVE_ALLOC_GUARD").is_ok_and(|v| v.trim() == "0"));
+        let said = SAID.fetch_add(1, Ordering::Relaxed);
+        if said < 40 || said.is_power_of_two() {
+            let _p = crate::recslab::Pause::new();
+            let place = |a: u64| format!("allocator {}{}", crate::engine::owner(a), ::native::gpu::alias_story(a).map(|s| format!(", {s}")).unwrap_or_default());
+            let words = |a: u64| -> String {
+                if crate::mem::readable(a, 64) { (0..8).map(|i| format!("{:016x}", unsafe { ((a + 8 * i) as *const u64).read_volatile() })).collect::<Vec<_>>().join(" ") } else { "unreadable".into() }
+            };
+            let loads: Vec<String> = pre.srcs.loads.iter().take(16).map(|&(at, a, n)| format!("[{at}] {a:#x}+{n} ({}): {}", place(a), words(a & !7))).collect();
+            let ranges: Vec<String> = pre.srcs.ranges.iter().take(16).map(|&(r, b, n)| format!("r{r}{} {b:#x}+{n:#x}", if prog.plan.resources.get(r).is_some_and(|x| x.written) { "w" } else { "" })).collect();
+            let hand = super::shadow::CUR_HAND_NS.load(Ordering::Acquire);
+            crate::warn!("native exec: dispatch {:016x} writes the title's page allocator's memory (r{r} {b:#x}+{n:#x}){}: walk flip {}, queue {:#x}, submission {} of {} handed over {:.1} ms ago, member {}, user {:x?}; ranges {}; loads {}", prog.hash, if on { ", left out" } else { "" }, self.flips, self.queue, super::shadow::walking(), super::shadow::handed(), super::shadow::hand_clock_ns().saturating_sub(hand) as f64 / 1e6, pre.member.is_some(), pre.user, ranges.join(", "), loads.join(" | "));
+            if said < 6 || said.is_power_of_two() {
+                #[cfg(target_os = "macos")]
+                if let Some(&(_, a, _)) = pre.srcs.loads.first() {
+                    super::writetrap::dump(a, 60);
+                }
+                let cur = super::shadow::walking();
+                let g = super::shadow::HANDS.lock();
+                for (n, t) in g.iter().filter(|(n, _)| *n + 12 >= cur) {
+                    crate::warn!("native exec:   submission {n}{}, handed over {:.1} ms ago: {t}", if *n == cur { " (this one)" } else { "" }, super::shadow::hand_clock_ns().saturating_sub(t.ns) as f64 / 1e6);
+                }
+                crate::warn!("native exec:   now: {}", super::shadow::title_frame(self.queue));
+            }
+        }
+        on
+    }
+
     pub(super) fn dispatch(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
         if !self.active() {
             return;
@@ -12931,6 +12998,9 @@ impl Front {
             return;
         }
         let groups = if initiator & (1 << 5) != 0 { thread_groups(prog.hash, groups, local, initiator) } else { groups };
+        if self.hits_allocator(&pre, prog) {
+            return;
+        }
         slow_spin(&AB_SLOW_WALK, 2);
         // (A run's member right after its run's dispatch: only what is its own, `dispatch_member`.)
         let tm = Tick::now();
@@ -29699,6 +29769,10 @@ fn dep_census_dispatch2(q: u32, prog: u64, ranges: &[(usize, u64, u64)], gpu: &[
     let half = *HALF.get_or_init(|| std::env::var("DS_NATIVE_DEP_BAR_SKIPHALF").ok().and_then(|v| v.parse().ok()));
     let skip = q as u64 == skipq && half.is_none_or(|h| prog & 1 == h);
     let bar = !held && dep && dep_bar_on() && (dep_bar_mode() == 1 || changed) && !skip;
+    // (The A/B word puts back only the barriers there would have been: none between two dispatches of one program.)
+    if dep_bar_mode() != 1 && !changed {
+        TILE_SKIPPED.store(false, Ordering::Relaxed);
+    }
     if why_on {
         crate::info!("dep why: q {q:x} {prog:016x} after {:016x} {}{}{}:{why}", c.last_why, if indirect { "indirect " } else { "" }, if held { "held " } else { "" }, if dep { "dep" } else { "free" });
         c.last_why = prog;

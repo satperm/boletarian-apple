@@ -128,6 +128,9 @@ pub static PRE_SIGNAL: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// Set once at start-up.
 pub static PRE_FAULT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// As `PRE_FAULT`, given the place too: the address, the pc, lr and fp (a test of the runtime's).
+pub static TEST_FAULT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
@@ -236,6 +239,17 @@ fn from_context(c: &CONTEXT, m: &mut MContext) {
 
 unsafe extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uc: *mut c_void) {
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let tf = TEST_FAULT.load(std::sync::atomic::Ordering::Acquire);
+            if tf != 0 && (sig == libc::SIGBUS || sig == libc::SIGSEGV) {
+                let m = &*((*(uc as *mut libc::ucontext_t)).uc_mcontext as *mut MContext);
+                let f: unsafe extern "C" fn(u64, u64, u64, u64) -> i32 = std::mem::transmute(tf);
+                if f((*info).si_addr as u64, m.pc, m.lr, m.fp) != 0 {
+                    return;
+                }
+            }
+        }
         let pf = PRE_FAULT.load(std::sync::atomic::Ordering::Acquire);
         if pf != 0 && (sig == libc::SIGBUS || sig == libc::SIGSEGV) {
             let f: unsafe extern "C" fn(u64) -> i32 = std::mem::transmute(pf);

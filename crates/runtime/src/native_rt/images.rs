@@ -260,6 +260,35 @@ struct Linger {
     began: u64,
 }
 
+/// An image another one took the place of (`Reg::unlean`, `Reg::new_image`), its views and when: destroyed once no
+/// index of the heap holds a view of it and the GPU is past every use (`Reg::sweep_old`).
+struct Old {
+    img: Img,
+    views: Vec<vk::ImageView>,
+    at: u64,
+}
+
+/// An old image work recorded from now on may still read, by indices kept on it while the GPU was not past the
+/// work before (`Linger`): given its successor's content at the first such read after each write (`Reg::follow`).
+struct Follow {
+    key: ImageKey,
+    old: u64,
+    written: bool,
+}
+
+/// `DS_NATIVE_FOLLOW=0`: work reading through an index kept on a replaced image reads what that held when it was
+/// replaced, as before 2026-12-27.
+fn follow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FOLLOW").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_FREE_OLD=0`: replaced images are kept to the end of the game, as before 2026-12-27.
+fn free_old_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FREE_OLD").ok().as_deref() != Some("0"))
+}
+
 /// The views and samplers made at heap indices (Ok) or that could not be (Err, with why), by
 /// (index, 0 sampled / 1 storage / 2 sampler); the made ones also flagged in dense tables by
 /// index, which every handle of every draw and dispatch asks (`ensure_view`, `ensure_sampler`)
@@ -499,7 +528,9 @@ pub struct Reg {
     used: HashSet<ImageKey>,
     /// Images a larger one replaced, kept until the end (views of them may
     /// be in flight).
-    retired: Vec<Img>,
+    retired: Vec<Old>,
+    /// Old images still read through indices of the heap while their successors are written (`follow`).
+    follows: Vec<Follow>,
     /// A count of storage bindings, the last that bound each image, and the
     /// binding each depth image was last fed from (`feed_depth`).
     stores: u64,
@@ -1483,10 +1514,11 @@ impl Reg {
             ex.destroy_image_now(&img.n);
             pins.extend(img.n.pin);
         }
-        for img in self.retired.drain(..) {
-            ex.destroy_image_now(&img.n);
-            pins.extend(img.n.pin);
+        for old in self.retired.drain(..) {
+            ex.destroy_image_now(&old.img.n);
+            pins.extend(old.img.n.pin);
         }
+        self.follows.clear();
         for p in pins {
             self.unpin(p, false);
         }
@@ -1797,7 +1829,8 @@ impl Reg {
         if !others.is_empty() {
             for o in others.iter().filter(|o| o.width == grown.width && o.height == grown.height && o.ty3d == grown.ty3d && same_class(o.format, grown.format) && o.layers <= grown.layers && o.levels <= grown.levels) {
                 if let Some(img) = self.images.remove(o) {
-                    self.retired.push(img);
+                    let views = self.old_views(o);
+                    self.retired.push(Old { img, views, at: self.now });
                     self.stats.superseded += 1;
                     // (Which images a new key retires, and the program whose view asked: a T# of other
                     // data in words 4-7 retired the image of its memory, NATIVE-FINDINGS.md 2026-12-12.)
@@ -1909,10 +1942,83 @@ impl Reg {
         let img = self.images.get_mut(key).expect("it was here");
         let (synced, last, first) = (img.synced, img.last, img.first);
         let old = std::mem::replace(&mut img.n, n);
-        self.retired.push(Img { n: old, synced, last, first });
+        let views = self.old_views(key);
+        let raw = vk::Handle::as_raw(old.image);
+        self.retired.push(Old { img: Img { n: old, synced, last, first }, views, at: self.now });
         self.views_stale(ex, key.base);
+        if follow_on() {
+            self.follows.push(Follow { key: *key, old: raw, written: false });
+        }
         self.layout_gen += 1;
         Ok(())
+    }
+
+    /// The views of image `k`, about to be replaced, taken from its records (its indices stay).
+    fn old_views(&mut self, k: &ImageKey) -> Vec<vk::ImageView> {
+        let mut views: Vec<vk::ImageView> = self.view_users.get_mut(k).map(|v| v.iter_mut().flat_map(|e| std::mem::take(&mut e.2)).collect()).unwrap_or_default();
+        views.extend(self.att.iter().filter(|(a, _)| a.0 == *k).map(|(_, v)| *v));
+        views.sort_unstable_by_key(|v| vk::Handle::as_raw(*v));
+        views.dedup();
+        views
+    }
+
+    /// Heap index `i` is about to be read: when it is kept on an old image whose successor was written since the
+    /// last such read, the old one gets its content first. (Films: every frame is built from the one before by a
+    /// shader; the frame after a replacement read the old image, 2026-12-27.)
+    fn follow(&mut self, ex: &mut Exec, i: u32) -> Result<(), String> {
+        let Some(&raw) = self.slot_img[0].get(i as usize) else { return Ok(()) };
+        let Some(f) = self.follows.iter_mut().find(|f| f.old == raw && f.written) else { return Ok(()) };
+        f.written = false;
+        let key = f.key;
+        let (Some(new), Some(old)) = (self.images.get(&key), self.retired.iter().find(|o| vk::Handle::as_raw(o.img.n.image) == raw)) else { return Ok(()) };
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 20 || n.is_power_of_two() {
+            crate::info!("native exec: {:#x} {}x{}x{} {:?}: the image it replaced given its content at flip {}, index {i} still reads that one ({n} so far)", key.base, key.width, key.height, key.layers, key.format, self.now);
+        }
+        ex.copy_blocks(&new.n, &old.img.n, key.levels.max(1), key.layers.max(1))
+    }
+
+    /// Replaced images given back, a look every 60 flips: those replaced 120 flips ago or more that no index of the heap
+    /// a draw may use holds, nor one waiting for its new view. (The GPU's work so far waited for: `retire_image`.)
+    fn sweep_old(&mut self, ex: &mut Exec) {
+        if self.retired.is_empty() || self.now % 60 != 0 || !free_old_on() {
+            return;
+        }
+        let due = |o: &Old| self.now >= o.at + 120;
+        if !self.retired.iter().any(due) {
+            return;
+        }
+        let mut held: HashSet<u64> = HashSet::default();
+        let olds: HashSet<u64> = self.retired.iter().map(|o| vk::Handle::as_raw(o.img.n.image)).collect();
+        for st in 0..2usize {
+            for (i, raw) in self.slot_img[st].iter().enumerate() {
+                if olds.contains(raw) && self.made.is_ok(i as u32, st as u32) {
+                    held.insert(*raw);
+                }
+            }
+        }
+        let mut k = 0;
+        while k < self.retired.len() {
+            let o = &self.retired[k];
+            let raw = vk::Handle::as_raw(o.img.n.image);
+            if self.now < o.at + 120 || held.contains(&raw) || o.img.n.pin.is_some() {
+                k += 1;
+                continue;
+            }
+            let o = self.retired.swap_remove(k);
+            self.follows.retain(|f| f.old != raw);
+            let gone: HashSet<vk::ImageView> = o.views.iter().copied().collect();
+            self.views.retain(|v| !gone.contains(v));
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static B: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let b = B.fetch_add(o.img.n.held_bytes(), std::sync::atomic::Ordering::Relaxed) + o.img.n.held_bytes();
+            if n <= 4 || n.is_power_of_two() {
+                crate::info!("native exec: replaced images given back: {n} so far, {} MiB; {} kept", b >> 20, self.retired.len());
+            }
+            ex.retire_image(o.img.n, o.views);
+        }
     }
 
     /// `unlean` for the image behind heap index `i`.
@@ -2738,6 +2844,7 @@ impl Reg {
     /// their new images made (their images made and filled now), held from the heap; once the GPU
     /// is past the flip after, the views are written and the old image retired.
     fn linger_tick(&mut self, ex: &mut Exec) {
+        self.sweep_old(ex);
         if self.lingering.is_empty() {
             return;
         }
@@ -3456,6 +3563,9 @@ impl Reg {
         if !self.streamed_over.is_empty() {
             self.streamed_over.remove(&k.base);
         }
+        for f in self.follows.iter_mut().filter(|f| f.key == k) {
+            f.written = true;
+        }
         let now = self.now;
         match self.written_at.insert(k, now) {
             Some(p) if p < now => {
@@ -4162,6 +4272,9 @@ impl Reg {
             self.zeroed_check(i);
         }
         if self.made.is_ok(i, k.1) {
+            if !storage && !self.follows.is_empty() {
+                return self.follow(ex, i);
+            }
             return Ok(());
         }
         if let Some(r) = self.made.get(&k) {

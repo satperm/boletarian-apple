@@ -13,30 +13,33 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 /// The GPU's busy time so far (ns), the draws and the dispatches, kept by the native executor at each flip.
 pub static GPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 
-/// A place: its name and the level. The hero stands where the level begins.
+/// A place: its name and the level. The hero stands where the level begins, or at `at` (x, y, z and the way it looks) where the
+/// title's own beginning is no place to stand: 1-3's has no floor (the hero fell, died and stood in 1-1), 4-2's lies in
+/// the rock, the camera in another part of it each time (the GPU's 8.8 to 13 ms there from run to run, 2026-12-28).
 struct Place {
     name: &'static str,
     level: &'static str,
+    at: Option<(f32, f32, f32, f32)>,
 }
 
 const PLACES: [Place; 17] = [
-    Place { name: "The Nexus", level: "0 1" },
-    Place { name: "Boletaria 1-1", level: "1 1" },
-    Place { name: "Boletaria 1-2", level: "1 2" },
-    Place { name: "Boletaria 1-3", level: "1 3" },
-    Place { name: "Boletaria 1-4", level: "1 4" },
-    Place { name: "Stonefang 2-1", level: "2 1" },
-    Place { name: "Stonefang 2-2", level: "2 2" },
-    Place { name: "Stonefang 2-3", level: "2 3" },
-    Place { name: "Latria 3-1", level: "3 1" },
-    Place { name: "Latria 3-2", level: "3 2" },
-    Place { name: "Latria 3-3", level: "3 3" },
-    Place { name: "Shrine of Storms 4-1", level: "4 1" },
-    Place { name: "Shrine of Storms 4-2", level: "4 2" },
-    Place { name: "Shrine of Storms 4-3", level: "4 3" },
-    Place { name: "Valley of Defilement 5-1", level: "5 1" },
-    Place { name: "Valley of Defilement 5-2", level: "5 2" },
-    Place { name: "Valley of Defilement 5-3", level: "5 3" },
+    Place { name: "The Nexus", level: "0 1", at: None },
+    Place { name: "Boletaria 1-1", level: "1 1", at: None },
+    Place { name: "Boletaria 1-2", level: "1 2", at: None },
+    Place { name: "Boletaria 1-3", level: "1 3", at: Some((55.47, 61.77, 530.35, 113.9)) },
+    Place { name: "Boletaria 1-4", level: "1 4", at: None },
+    Place { name: "Stonefang 2-1", level: "2 1", at: None },
+    Place { name: "Stonefang 2-2", level: "2 2", at: None },
+    Place { name: "Stonefang 2-3", level: "2 3", at: None },
+    Place { name: "Latria 3-1", level: "3 1", at: None },
+    Place { name: "Latria 3-2", level: "3 2", at: None },
+    Place { name: "Latria 3-3", level: "3 3", at: None },
+    Place { name: "Shrine of Storms 4-1", level: "4 1", at: None },
+    Place { name: "Shrine of Storms 4-2", level: "4 2", at: Some((3.71, 5.37, -398.89, 31.1)) },
+    Place { name: "Shrine of Storms 4-3", level: "4 3", at: None },
+    Place { name: "Valley of Defilement 5-1", level: "5 1", at: None },
+    Place { name: "Valley of Defilement 5-2", level: "5 2", at: None },
+    Place { name: "Valley of Defilement 5-3", level: "5 3", at: None },
 ];
 
 const SETTLE_S: u32 = 4;
@@ -59,6 +62,9 @@ fn script() -> String {
     let mut s = String::from("wait 3.0\nwaitForLevelLoading\nwaitForResourceLoading\n+cp11_characters_playerNoDead 1\n+cp11_characters_playerNoDamage 1\n+cp11_characters_playerNoHit 1\n");
     for (i, p) in PLACES.iter().enumerate() {
         s += &format!("print \"dsport-control: playerbench goes {i}\"\n+cp11_loadLevel {}\nwait 3.0\nwaitForLevelLoading\nwaitForResourceLoading\n", p.level);
+        if let Some((x, y, z, w)) = p.at {
+            s += &format!("+SetPlayerPos posX={x} posY={y} posZ={z} eulerX=0 eulerY={w} eulerZ=0 camEulerX=-5 camEulerY={w} camEulerZ=0\nwait 1.0\nwaitForResourceLoading\n");
+        }
         s += &format!("wait {SETTLE_S}.0\nprint \"dsport-control: playerbench begin {i}\"\nwait {MEASURE_S}.0\nprint \"dsport-control: playerbench end {i}\"\nwait 0.2\n");
     }
     s += "print \"dsport-control: playerbench done\"\n";

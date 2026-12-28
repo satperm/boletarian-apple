@@ -157,7 +157,7 @@ sysv! {
     fn sceKernelGetProcessTimeCounterFrequency() -> u64 { tsc_hz() }
     fn sceKernelReadTsc() -> u64 { unsafe { crate::arch::rdtsc() } }
     fn sceKernelGetTscFrequency() -> u64 { tsc_hz() }
-    fn sceKernelUsleep(us: u32) -> i32 { sleep_us(us as u64); 0 }
+    fn sceKernelUsleep(us: u32) -> i32 { crate::native_rt::shadow::test_stall(b'u'); sleep_us(us as u64); 0 }
     fn sceKernelSleep(s: u32) -> i32 { std::thread::sleep(Duration::from_secs(s as u64)); 0 }
     fn sceKernelNanosleep(req: *const i64, rem: *mut i64) -> i32 {
         if req.is_null() { return sce(EINVAL); }

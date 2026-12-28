@@ -32,6 +32,8 @@ pub mod livecheck;
 pub mod present;
 pub mod ww;
 pub mod shadow;
+#[cfg(target_os = "macos")]
+pub mod writetrap;
 pub mod tex;
 pub mod upscale;
 pub mod dlss_check;

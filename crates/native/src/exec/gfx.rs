@@ -912,7 +912,10 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
                 i.flags = flags;
                 crate::gpu::driver_call(3, || unsafe { dev.create_graphics_pipelines(cache, &[i], None) }).map(|v| v[0]).map_err(|(_, e)| e)
             })
-            .map(|(p, _)| p)
+            .map(|(p, m)| {
+                super::unrecorded(m, t, || format!("graphics {vh:016x} {ph:016x} (record g{:016x}, vertex {:?}, pixel {:?})", k.get(), vs.2.resources, ps.map(|p| &p.2.resources)));
+                p
+            })
         }
         None => crate::gpu::driver_call(3, || unsafe { dev.create_graphics_pipelines(f.pcache, &info, None) }).map(|v| v[0]).map_err(|(_, e)| e),
     };

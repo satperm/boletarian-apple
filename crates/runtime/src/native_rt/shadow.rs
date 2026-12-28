@@ -4082,6 +4082,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
         }
     }
     while let Ok((q, b, hand)) = ::native::gpu::hot_recv(&rx) {
+        test_stall(b'p');
         let _slab = pre_slab_on().then(|| crate::recslab::Scope::enter_as(2));
         let delay = if records { pre_delay_ns() } else { 0 };
         if delay > 0 {
@@ -4927,6 +4928,138 @@ pub(crate) fn hand_clock_ns() -> u64 {
     ::native::exec::clock_ns()
 }
 
+/// `DS_TEST_STALL=<where>:<ms>:<every ms>` (a test): a stop of that length now and then, as macOS
+/// makes them on a Mac short of memory: `g` before the title sees the GPU's work done, `w` before the
+/// walk of a submission, `p` before its pre-walk, `u` in the title's own threads' sleeps; several
+/// letters for several places; `x`: a fault in a title's thread after <every ms>. The rare faults such stops bring come often with it.
+pub(crate) fn test_stall(at: u8) {
+    static HOW: OnceLock<Option<(Vec<u8>, u64, u64)>> = OnceLock::new();
+    static LAST: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+    let Some((what, ms, every)) = HOW.get_or_init(|| {
+        let v = std::env::var("DS_TEST_STALL").ok()?;
+        let mut p = v.split(':');
+        let r = (p.next()?.bytes().collect::<Vec<u8>>(), p.next()?.trim().parse().ok()?, p.next()?.trim().parse().ok()?);
+        crate::warn!("DS_TEST_STALL={v}: stops made on purpose (a test)");
+        Some(r)
+    }) else { return };
+    if at == b'u' && what.contains(&b'x') && hand_clock_ns() / 1_000_000 > *every {
+        crate::warn!("DS_TEST_STALL: a fault made on purpose");
+        unsafe { std::ptr::write_volatile(0x32c3be8 as *mut u64, 1) };
+    }
+    if !what.contains(&at) {
+        return;
+    }
+    let l = &LAST[match at { b'g' => 0, b'w' => 1, b'p' => 2, _ => 3 }];
+    let now = hand_clock_ns() / 1_000_000;
+    let was = l.load(std::sync::atomic::Ordering::Relaxed);
+    if now < was + every || l.compare_exchange(was, now + ms, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_err() {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(*ms));
+}
+
+/// `DS_TEST_CHAOS=<ms>:<every ms>[:<part of a thread's name>]` (a test): every so often a thread of
+/// this process, by chance (of those named so), is stopped wherever it stands, for up to that long,
+/// as one is that waits for a page from the disk on a Mac short of memory. Races that need such a
+/// stop, the title's and ours, come out in minutes.
+#[cfg(target_os = "macos")]
+pub(crate) fn test_chaos() {
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn task_threads(task: u32, list: *mut *mut u32, n: *mut u32) -> i32;
+        fn thread_suspend(t: u32) -> i32;
+        fn thread_resume(t: u32) -> i32;
+        fn thread_info(t: u32, flavor: u32, out: *mut u8, n: *mut u32) -> i32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn vm_deallocate(task: u32, a: usize, n: usize) -> i32;
+        fn mach_thread_self() -> u32;
+    }
+    let Ok(v) = std::env::var("DS_TEST_CHAOS") else { return };
+    let mut p = v.splitn(3, ':');
+    let (Some(ms), Some(every)) = (p.next().and_then(|x| x.parse::<u64>().ok()), p.next().and_then(|x| x.parse::<u64>().ok())) else { return };
+    let part = p.next().unwrap_or("").to_string();
+    crate::warn!("DS_TEST_CHAOS={v}: threads stopped by chance (a test)");
+    let _ = std::thread::Builder::new().name("test chaos".into()).spawn(move || unsafe {
+        let me = mach_thread_self();
+        let mut x = hand_clock_ns() | 1;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n.max(1)
+        };
+        // (While a thread stands stopped nothing here allocates or logs: it may hold those locks.)
+        loop {
+            std::thread::sleep(std::time::Duration::from_micros(every * 500 + rnd(every * 1000)));
+            let (mut list, mut n) = (std::ptr::null_mut::<u32>(), 0u32);
+            if task_threads(mach_task_self_, &mut list, &mut n) != 0 {
+                continue;
+            }
+            let ts = std::slice::from_raw_parts(list, n as usize);
+            for _ in 0..64 {
+                let t = ts[rnd(n as u64) as usize];
+                // (THREAD_EXTENDED_INFO: the name is its last 64 bytes of 112.)
+                let (mut b, mut k) = ([0u8; 112], 28u32);
+                if t == me || thread_info(t, 5, b.as_mut_ptr(), &mut k) != 0 {
+                    continue;
+                }
+                let name = &b[48..];
+                let len = name.iter().position(|&c| c == 0).unwrap_or(64);
+                if !part.is_empty() && !name[..len].windows(part.len()).any(|w| w == part.as_bytes()) {
+                    continue;
+                }
+                let us = rnd(ms * 1000);
+                if thread_suspend(t) == 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(us));
+                    thread_resume(t);
+                }
+                break;
+            }
+            for &t in ts {
+                mach_port_deallocate(mach_task_self_, t);
+            }
+            vm_deallocate(mach_task_self_, list as usize, n as usize * 4);
+        }
+    });
+}
+
+/// The title's own frame bookkeeping (its render back end's object, eboot+0x2f65f58): its frame
+/// counter, the frame's place of two, the two places' labels as they stand and the values it waits
+/// for in them before it writes that place's memory again and frees what the frame before used.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TitleFrame {
+    pub ns: u64,
+    pub queue: u32,
+    pub count: u32,
+    pub place: u32,
+    pub labels: [u64; 2],
+    pub wants: [u64; 2],
+}
+
+impl std::fmt::Display for TitleFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "queue {:#x}, the title's frame {} (place {}), its labels {:?}, it waits for {:?}", self.queue, self.count, self.place, self.labels, self.wants)
+    }
+}
+
+pub(crate) fn title_frame(queue: u32) -> TitleFrame {
+    let mut t = TitleFrame { ns: hand_clock_ns(), queue, ..Default::default() };
+    let rd = |a: u64| if a != 0 && a & 7 == 0 && crate::mem::readable(a, 8) { unsafe { (a as *const u64).read_volatile() } } else { 0 };
+    let p = rd(0x8_0000_0000 + 0x2f6_5f58);
+    if p != 0 && crate::mem::readable(p, 0x920) {
+        t.count = unsafe { ((p + 0xc) as *const u32).read_volatile() };
+        t.place = unsafe { ((p + 0x918) as *const u32).read_volatile() };
+        for k in 0..2 {
+            t.labels[k as usize] = rd(rd(p + 0x8e8 + 8 * k));
+            t.wants[k as usize] = rd(p + 0x8f8 + 8 * k);
+        }
+    }
+    t
+}
+
+/// `title_frame` at each hand-over of the last 256 (diagnosis, `exec::hits_allocator`).
+pub(crate) static HANDS: Mutex<std::collections::VecDeque<(u64, TitleFrame)>> = Mutex::new(std::collections::VecDeque::new());
+
 /// The takes' look clock when the title handed over the submission being walked (`exec::look_clock`):
 /// its records' words were all read after it (the pre-walk's as the walk's), so a page the takes
 /// copied no later than it holds no CPU write those words miss (`Run::loads_changed`).
@@ -5044,6 +5177,8 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             std::thread::Builder::new()
                 .name("native-walk".into())
                 .spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    test_chaos();
                     WALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
                     crate::thread::pin_native();
                     let mut core_on = false;
@@ -5058,6 +5193,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                         CUR_H.store(h, std::sync::atomic::Ordering::Release);
                         CUR_HAND_NS.store(at, std::sync::atomic::Ordering::Release);
                         CUR_WALK_Q.store(q, std::sync::atomic::Ordering::Relaxed);
+                        test_stall(b'w');
                         submit_now(q, &b);
                         #[cfg(target_os = "macos")]
                         ::native::gpu::sublog_note(b'w', q as u64, b.iter().map(|b| b.1 as u64).sum());
@@ -5091,6 +5227,15 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             }
             let _ = ptx.send((queue, buffers.to_vec(), hand_clock_ns()));
         }
+        {
+            let mut g = HANDS.lock();
+            if g.len() >= 256 {
+                g.pop_front();
+            }
+            g.push_back((n - 1, title_frame(queue)));
+        }
+        #[cfg(target_os = "macos")]
+        super::writetrap::arm();
         let t = Instant::now();
         let hand_ns = hand_clock_ns();
         let _ = tx.send((queue, buffers.to_vec(), h, hand_ns));

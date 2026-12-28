@@ -1417,6 +1417,17 @@ static void encode_pass(VkmCmd *c) {
                 c->pass = q;
             }
         }
+        // (`k<targets>x<width>`: such a pass draws nothing and clears nothing: its targets keep what an earlier frame drew, the
+        // price of drawing again what has not changed.)
+        snprintf(w[0], sizeof w[0], "k%dx%u", n, c->passW);
+        if (vkm_ab(w[0])) {
+            MTL4RenderPassDescriptor *q = [c->pass copy];
+            for (int i = 0; i < 8; i++) if (q.colorAttachments[i].texture) q.colorAttachments[i].loadAction = MTLLoadActionLoad;
+            if (q.depthAttachment.texture) q.depthAttachment.loadAction = MTLLoadActionLoad;
+            if (q.stencilAttachment.texture) q.stencilAttachment.loadAction = MTLLoadActionLoad;
+            c->pass = q;
+            c->recs.length = 0;
+        }
         if (l || ls) {
             MTL4RenderPassDescriptor *q = [c->pass copy];
             for (int i = 0; i < 8; i++) {

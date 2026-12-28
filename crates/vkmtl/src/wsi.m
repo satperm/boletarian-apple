@@ -332,7 +332,7 @@ static void between_present(id<CAMetalDrawable> made, id<CAMetalDrawable> own, d
     [own presentAtTime:next + mean * 0.5];
 }
 
-// `VKM_EVEN=0|1`: at the title's cap a frame is shown at a refresh of its own, two of a 120 Hz screen's after the last one's, not
+// `VKM_EVEN=0|1|60`: at the title's cap a frame is shown at a refresh of its own, two of a 120 Hz screen's after the last one's, not
 // at the first one after the GPU is done with it: near a refresh's edge one frame stood for three of them and the next for
 // one. The refreshes' times come from the display (`presentedTime`). Below the cap: at once, as ever.
 static double seen_at; // when the last picture came on the screen (`bm`)
@@ -357,7 +357,10 @@ static void even_present(id<CAMetalDrawable> dr, double at) {
         if (hz >= 30 && hz <= 500) R = 1.0 / hz;
     }
     double step = MAX(1, round(mean / R)) * R;
-    BOOL steady = mean < 0.0171 && seen > 0 && at - seen < 0.2 && fabs(step - mean) < 0.001;
+    // (At a cap of 30 too: there 7 frames in 100 came a refresh early, 2026-12-28. `VKM_EVEN=60`: at 60 alone.)
+    static int only60 = -1;
+    if (only60 < 0) only60 = getenv("VKM_EVEN") && !strcmp(getenv("VKM_EVEN"), "60");
+    BOOL steady = (mean < 0.0171 || (!only60 && fabs(mean - 1.0 / 30) < 0.0005)) && seen > 0 && at - seen < 0.2 && fabs(step - mean) < 0.001;
     next += step;
     next = seen + round((next - seen) / R) * R; // (on the display's own refreshes)
     if (next < ready || next > ready + 1.5 * R) next = seen + ceil((ready - seen) / R) * R, moved++;

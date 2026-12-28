@@ -404,6 +404,7 @@ pub extern "C" fn after_step(regs: *const u64, _arg: u32) {
     let app = unsafe { *regs.add(3) };
     #[cfg(target_arch = "aarch64")]
     crate::propstore::on_step(BASE.load(Relaxed));
+    crate::cullroom::on_step(BASE.load(Relaxed));
     // (Frame generation's and Reflex's markers: the end of this frame's simulation, Reflex's
     // sleep and the start of the next one's, numbered by the walk's flip that ends each.)
     if crate::native_rt::framegen::markers_on() {

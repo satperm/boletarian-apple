@@ -116,7 +116,7 @@ struct LauncherView: View {
                 switch model.native {
                 case .ready: badge("Native Apple Silicon", systemImage: "checkmark.seal.fill", tint: .green)
                 case .failed: badge("The native build failed", systemImage: "exclamationmark.triangle.fill", tint: .orange)
-                case .absent: badge("Native build at the first start", systemImage: "hammer", tint: .secondary)
+                case .absent: badge(model.rebuild ? "Native build after the update" : "Native build at the first start", systemImage: "hammer", tint: .secondary)
                 case .unknown: EmptyView()
                 }
             }
@@ -184,6 +184,7 @@ struct LauncherView: View {
             HStack(spacing: 8) {
                 Image(systemName: "info.circle").foregroundStyle(.secondary)
                 Text(model.native == .ready ? "The first Play prepares the game's shaders for this Mac: some minutes, once."
+                     : model.rebuild ? "This version builds the native game anew from your files, once: some minutes. Only shaders that are missing are prepared. The benchmark is available after that."
                      : "The first Play builds the native game from your files and prepares its shaders: 15 to 30 minutes, once. The benchmark is available after that.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button("Do It Now", action: model.prepare).controlSize(.small).help("Build and prepare without starting the game.")

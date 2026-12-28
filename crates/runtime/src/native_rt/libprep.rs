@@ -363,7 +363,8 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
 /// what is missing is compiled. 3: the compute variants known from play (`keep_known`).
 /// 4: the graphics ones too (`keep_known_gfx`).
 /// 5: the variants met on the M5 Pro in three hours of play (1-1 to 5-1, 2026-12-27).
-const PAIRS: u32 = 5;
+/// 6: those of a tour of the 97 points of interest of all 16 levels (2026-12-28).
+const PAIRS: u32 = 6;
 
 /// The launcher's check for the native renderer (`--translation-fingerprint`): the device, its
 /// driver, the preparation's key and its pipelines' form, as `prepared.txt` names them.

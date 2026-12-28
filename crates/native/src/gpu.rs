@@ -2314,7 +2314,13 @@ pub fn save_vk_caches() {
 /// macOS: the process ends right after this (`vkmtl::end`).
 #[cfg(target_os = "macos")]
 pub fn end_gpu() {
-    vkmtl::end(300);
+    end_gpu_in(300);
+}
+
+/// As `end_gpu`, the queues given up to `ms`.
+#[cfg(target_os = "macos")]
+pub fn end_gpu_in(ms: u32) {
+    vkmtl::end(ms);
 }
 
 /// The Vulkan entry points: the loader's; on macOS vkmtl's, the subset on Metal 4 with no loader

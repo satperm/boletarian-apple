@@ -566,6 +566,7 @@ pub extern "C" fn mask_wait_cull(regs: *const u64, _arg: u32) {
     let (Some(kind), Some(idx)) = (rd32(desc + 0x44), rd32(desc + 0x48)) else { return };
     let (masks, count) = masks_of(set, ctx, &[mask_slot(kind, idx as i32)]);
     wait_masks(&masks);
+    note_walk(set, desc, &masks, count);
     if diag_on() {
         if let Some(&(m, _)) = masks.first() {
             WALKED.lock().get_or_insert_with(std::collections::HashMap::new).insert(m, mask_bits(m, count));
@@ -574,6 +575,34 @@ pub extern "C" fn mask_wait_cull(regs: *const u64, _arg: u32) {
             }
         }
     }
+}
+
+/// `DS_TEST_CULL_DUMP`: the culls' last walks of a mask: when, the set, the pass, the mask, the set's
+/// objects, the bits set, and how the wait for the GPU's writes went (`exec::WAIT_HOW`).
+static WALKS: parking_lot::Mutex<std::collections::VecDeque<(f64, u64, u64, u64, u64, u64, u64)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+fn note_walk(set: u64, desc: u64, masks: &[(u64, u64)], count: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DS_TEST_CULL_DUMP").is_some()) {
+        return;
+    }
+    let m = masks.first().map_or(0, |x| x.0);
+    let how = crate::native_rt::exec::WAIT_HOW.with(|c| c.get());
+    let mut g = WALKS.lock();
+    if g.len() >= 600 {
+        g.pop_front();
+    }
+    g.push_back((crate::log::elapsed_ms() as f64, set, desc, m, count, mask_bits(m, count), how));
+}
+
+/// The walks noted, into `path`: with the bits each mask has now, and its set's number.
+pub fn dump_walks(path: &str) {
+    let g = WALKS.lock();
+    let mut out = String::new();
+    for &(t, set, desc, m, count, bits, how) in g.iter() {
+        out += &format!("{t:.1} set {set:x} index {} pass {desc:x} mask {m:x} objects {count} bits {bits} now {} how {:#x} need {}\n", rd32(set + 0x198).unwrap_or(0), mask_bits(m, count), how & 0xff, how >> 8);
+    }
+    let _ = std::fs::write(path, out);
 }
 
 /// `cullsets <n>` (control, diagnosis): the next n draws' walks of object sets logged into

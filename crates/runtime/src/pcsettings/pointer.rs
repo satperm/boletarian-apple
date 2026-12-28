@@ -525,8 +525,22 @@ pub fn tick() {
     }
     // Another menu screen: its rows may be nodes made for it (lists a data provider fills): the
     // index is made again (in the background; the old one serves meanwhile).
+    let kbm = input::last_device() == input::DEVICE_KBM;
+    static TOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // A controller moves the focus by itself: only our own rows and button are looked at, among the nodes the first scan
+    // found (`uistate::pad_tree`), and no screen is scanned. The first use of the mouse or a key scans the screen it is on.
+    if !kbm && !uistate::scan_for_all() {
+        *STATE.lock() = None;
+        TOP.store(0, Relaxed);
+        let Some(pad) = uistate::pad_tree() else { return };
+        uistate::guarded(&pad, || {
+            let found = focused(&pad);
+            super::bindings::tick(&pad, &found);
+            crate::quit::tick(&found);
+        });
+        return;
+    }
     {
-        static TOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let top = uistate::menu_top().unwrap_or(0);
         if TOP.swap(top, Relaxed) != top {
             // (Another screen: an earlier grid's cells and a step counted for an earlier list
@@ -542,7 +556,6 @@ pub fn tick() {
     let Some(tree) = uistate::tree() else { return };
     // The nodes are read with their pools held mapped (`uistate::guarded`; a skipped vblank
     // when the title's mappings change meanwhile); a new scan is asked for after it.
-    let kbm = input::last_device() == input::DEVICE_KBM;
     if uistate::guarded(&tree, || tick_nodes(&tree, want, kbm)) == Some(true) {
         uistate::rescan();
     }

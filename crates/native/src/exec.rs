@@ -1178,6 +1178,22 @@ fn spv_dump(kind: char, prog: u64, key: u64, code: &[u32]) {
     }
 }
 
+/// A pipeline made beside play that had no record in the store, named in the log: what the preparation missed (the
+/// first 200 of a session; none while preparing, `--native-prepare`).
+fn unrecorded(m: crate::store::Made, since: Instant, what: impl FnOnce() -> String) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if m != crate::store::Made::Compiled || !*ON.get_or_init(|| !std::env::args().any(|a| a == "--native-prepare")) || SAID.fetch_add(1, Ordering::Relaxed) >= 200 {
+        return;
+    }
+    if let Some(f) = crate::gpu::LOG.get() {
+        let mut w = what();
+        w.truncate(w.char_indices().nth(600).map_or(w.len(), |(i, _)| i));
+        f(&format!("native exec: a pipeline without a record, {:.0} ms: {w}", since.elapsed().as_secs_f64() * 1e3));
+    }
+}
+
 /// A program's compute pipeline (`spec` carries its group size, RSRC2 and wave size): its native
 /// module translated (made again unmarked when its marked form is too big, `MARKED_BLOCKS_MAX`),
 /// its layouts and the pipeline made through the driver's cache. On any thread
@@ -1250,7 +1266,10 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
                     i.flags = flags;
                     crate::gpu::driver_call(3, || unsafe { d.create_compute_pipelines(cache, &[i], None) }).map(|v| v[0]).map_err(|(_, e)| e)
                 })
-                .map(|(p, _)| p)
+                .map(|(p, m)| {
+                    unrecorded(m, t, || format!("compute {hash:016x} (record c{:016x}, group {:?}, wave64 {}, RSRC2 {:x}, batched {}, {:?})", k.get(), spec.cs_local_size, spec.wave64, spec.cs_rsrc2, spec.batched, spec.resources));
+                    p
+                })
             }
             None => crate::gpu::driver_call(3, || unsafe { d.create_compute_pipelines(f.pcache, &info, None) }).map(|v| v[0]).map_err(|(_, e)| e),
         };

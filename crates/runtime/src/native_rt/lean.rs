@@ -84,9 +84,20 @@ fn write(t: &mut Table, k: &ImageKey, need: bool) {
     }
 }
 
+/// A film's picture: its brightness (R8_UINT) or its colours (R8G8_UINT). Bink writes every frame of a film
+/// into two of these in turn, by a shader, each built from the one before. One made lean was made again at its first
+/// write, while the index the next frame reads it by stayed on the old image for 2-3 frames (`Reg::views_stale`):
+/// that frame, and all after it, were built from what the memory held before, another film broken off or nothing
+/// (the menu's picture in blocks on the M5 Pro, 2026-12-27; the green film of a first benchmark).
+/// `DS_NATIVE_LEAN_FILMS=1`: lean as any other.
+fn film_plane(k: &ImageKey) -> bool {
+    static OLD: OnceLock<bool> = OnceLock::new();
+    matches!(k.format, ash::vk::Format::R8_UINT | ash::vk::Format::R8G8_UINT) && !*OLD.get_or_init(|| std::env::var("DS_NATIVE_LEAN_FILMS").ok().as_deref() == Some("1"))
+}
+
 /// Whether an image of `k` about to be made is made lean; small ones never are.
 pub fn lean(k: &ImageKey) -> bool {
-    if !on() || k.ty3d || u64::from(k.width) * u64::from(k.height) < 256 * 256 {
+    if !on() || k.ty3d || u64::from(k.width) * u64::from(k.height) < 256 * 256 || film_plane(k) {
         return false;
     }
     let mut t = table().lock().unwrap_or_else(|e| e.into_inner());

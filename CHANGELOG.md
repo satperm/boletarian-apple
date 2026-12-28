@@ -2,6 +2,32 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.9
+
+- A crash after many level loads in one session is fixed; every earlier version has it. Each load used up a little of the address space the
+  graphics chip can see. After 30 to 70 loads a level's data lay outside it, part of the chip's work was skipped, and the game crashed soon after.
+- A rare crash when a level is left is fixed. When the game gave up an object it had not finished making, it closed that object
+  through an address that was not there yet.
+- Fewer short pauses on Macs with 24 GB. At every menu screen the port searched the whole of the game's memory for menu items, for two to
+  four seconds, and pulled memory out of macOS's compressor to do it: about half of all long frames in our recordings of play. With a
+  controller it now searches once, at the first menu; with a mouse it reads a third of the memory.
+- Fewer long frames when the game gives back the textures of an area just left: its threads no longer wait for the port's own check of
+  those textures, up to 150 ms of one frame before.
+- A shorter pause when a boss appears on a Mac short of memory. The game looks for its scene's parts by name then, through memory macOS had
+  packed away, one page after another: 190 to 350 ms of a standing picture before the Old Monk in 3-3, about 100 ms now. The native
+  game is built once more after this update for it: some minutes.
+- Less memory in use: textures that have not changed for a long time are checked less and less often, and pictures the game replaced are
+  given back. In a test walk on a Mac set up like one with 24 GB the game held 17 GB instead of 19.
+- On Macs short of memory macOS no longer packs away and unpacks memory the game has given up: about a sixth fewer long frames in play in
+  our tests on a Mac set up like one with 24 GB.
+- With the game's limit of 30 FPS its frames now come at even distances; one in sixteen came too early or too late.
+- The film behind the main menu no longer shows blocks of the film before it.
+- After a crash the game's memory goes back to macOS; up to 12 GB could stay taken until the Mac was restarted. When the game stops itself
+  because of an error of its own, the crash report now says so; it used to close without a word.
+- 280 more variants of the shaders are prepared ahead. The preparation runs once more after this update and makes only what is missing.
+- The benchmark measures 1-3 and 4-2 at places where one can stand: in 1-3 the hero fell to their death, in 4-2 they stood inside the rock.
+  Results for these two levels, and the average, can't be compared with those of earlier versions.
+
 ## 0.1.8
 
 - Shorter pauses where the game loads the next part of a level, most of all on Macs with 24 GB. The game's threads waited for the

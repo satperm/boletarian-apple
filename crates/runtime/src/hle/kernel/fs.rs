@@ -578,10 +578,29 @@ pub fn vfs_close(fd: i32) -> i32 {
     }
 }
 
+/// The title's last lines in a frame of stars: how its engine says why it stops (`* Message: Out of Memory, ...`).
+static SAID: parking_lot::Mutex<std::collections::VecDeque<String>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+
+/// They, a line each, for the report of its end.
+pub fn last_said() -> String {
+    SAID.try_lock_for(std::time::Duration::from_millis(200)).map(|g| g.iter().map(|l| format!("    {l}\n")).collect()).unwrap_or_default()
+}
+
 fn console_write(fd: i32, data: &[u8]) {
     let s = String::from_utf8_lossy(data);
     for line in s.trim_end_matches('\n').split('\n') {
         crate::info!("[guest fd{fd}] {line}");
+        if line.starts_with("* ") {
+            let mut g = SAID.lock();
+            if g.len() == 12 {
+                g.pop_front();
+            }
+            g.push_back(line.chars().take(400).collect());
+        }
+        #[cfg(target_arch = "aarch64")]
+        if line.contains("dsport-test: stop") {
+            crate::lifted::test_stop();
+        }
         // The title loads a world (its own line at every level load): `maskwait subload`'s window.
         if let Some(rest) = line.split("Loading world ").nth(1) {
             crate::cullread::note_level_load();

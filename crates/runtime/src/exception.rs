@@ -13,6 +13,17 @@ static HOST_IMAGE: OnceLock<(u64, u64)> = OnceLock::new();
 static IN_HANDLER: AtomicBool = AtomicBool::new(false);
 /// Host thread id of the thread producing the fatal report.
 static REPORTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The fatal report being composed (on the reporter's stack; its own nested fault reads it).
+static PARTIAL: std::sync::atomic::AtomicPtr<String> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// An address by its image and symbol (macOS), else as it is.
+fn dl_name(addr: u64) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(s) = dl_symbol(addr) {
+        return s;
+    }
+    format!("{addr:#x}")
+}
 
 /// Samples a running thread: suspends it, reads its context and unwinds it
 /// (see `unwind`), then resumes it and symbolizes the frames. Nothing is
@@ -1563,6 +1574,15 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                     use std::io::Write;
                     let _ = writeln!(std::io::stderr(), "nested fault {code:#010x} at {rip:#x} while writing a fatal report");
                 }
+                // (What was composed by then is the report: the title's other threads run on beside
+                // it, so memory found readable may be gone at the read. Without this a crash left
+                // no report and its GPU work running, 2026-12-28.)
+                let part = PARTIAL.swap(std::ptr::null_mut(), Ordering::SeqCst);
+                if !part.is_null() {
+                    let t = format!("{}\n  (the report ends here: a fault while it was written, at {})\n", (*part).trim_end(), dl_name(rip));
+                    crate::fatal_report(&t);
+                    crate::fatal_exit(0xD50F, "a fault while writing a fatal report");
+                }
                 crate::log::try_flush();
                 windows_sys::Win32::System::Threading::TerminateProcess(
                     windows_sys::Win32::System::Threading::GetCurrentProcess(),
@@ -1591,7 +1611,8 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
         if break_stats_enabled() {
             dump_break_stats();
         }
-        let mut r = String::new();
+        let mut r = String::with_capacity(1 << 16);
+        PARTIAL.store(&mut r, Ordering::SeqCst);
         use std::fmt::Write;
         let _ = writeln!(r, "FATAL {} ({:#010x}) at {} [{}]", code_name(code), code, describe(rip), crate::log::thread_name());
         // The first line goes out at once: if composing the rest faults, it survives.
@@ -1824,11 +1845,16 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                     let _ = writeln!(r, "    {}", host_symbol(a));
                 }
             }
+            // (`DS_TEST_FAULT=2`: a second fault here, to see that the part above is saved.)
+            if std::env::var("DS_TEST_FAULT").ok().as_deref() == Some("2") {
+                std::ptr::write_volatile(0x32c3bf0 as *mut u64, 1);
+            }
             let _ = writeln!(r, "  guest frames:");
             for &a in &guest[..ng] {
                 let _ = writeln!(r, "    {}", describe(a));
             }
         }
+        PARTIAL.store(std::ptr::null_mut(), Ordering::SeqCst);
         crate::fatal_report(&r);
         crate::fatal_exit(0xD501, "fatal exception");
     }

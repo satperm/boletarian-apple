@@ -36,6 +36,21 @@ pub const MMAP_BASE: u64 = 0x9_0000_0000;
 /// macOS under Rosetta 2: the system's span inside the guest range (`reserve_free_pieces`).
 #[cfg(target_os = "macos")]
 pub const HOST_HOLE: (u64, u64) = (0xfc000_0000, 0x70_0000_0000);
+/// macOS: where mappings may go once the place from `MMAP_BASE` is full, up to `MODULE_END` (the
+/// title's three modules end at 0x8_0420_c000).
+#[cfg(target_os = "macos")]
+pub const MODULE_ROOM: u64 = 0x8_1000_0000;
+/// `DS_TEST_MAP_LOG=<file>` (a test): every mapping the title asks for and every range given back, a line each, to
+/// try ways of placing them on the record (`choose_addr`).
+pub fn map_log(line: impl FnOnce() -> String) {
+    use std::io::Write;
+    static F: std::sync::OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+    let f = F.get_or_init(|| std::env::var_os("DS_TEST_MAP_LOG").and_then(|p| std::fs::File::create(p).ok()).map(|f| Mutex::new(std::io::BufWriter::new(f))));
+    if let Some(f) = f {
+        let _ = writeln!(f.lock(), "{}", line());
+    }
+}
+
 /// An address of the title's mappings as the findings name it (their layout from
 /// 0x10_0000_0000) in this build's layout (`MMAP_BASE`: 0x9_0000_0000 on macOS).
 pub const fn title_addr(a: u64) -> u64 {
@@ -2040,7 +2055,7 @@ fn mixed_views_make(addr: u64, size: u64, phys: u64, prot: u32) -> u64 {
 fn mixed_view_release(w: u64) {
     let win = mixed_window();
     {
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(w, w + win);
         let _arm = crate::gpu::resident::remap_guard();
         if let Err(e) = crate::sections::unmap_view(w) {
             crate::warn!("mem: {e}");
@@ -2069,7 +2084,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
     }
     let mut copy = vec![0u8; win as usize];
     {
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(w, w + win);
         let _arm = crate::gpu::resident::remap_guard();
         // (Readable first: the guest's protection may forbid our reads.)
         let mut old = 0u32;
@@ -2087,7 +2102,7 @@ fn mixed_view_privatize(w: u64, prot: u32) {
         crate::sections::alias_unref(w, win, slot, crate::gpu::imports_may_cover);
     }
     let ok = mixed_make(w, w + win).is_ok() && {
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(w, w + win);
         let _arm = crate::gpu::resident::remap_guard();
         let p = unsafe { VirtualAlloc(w as _, win as usize, MEM_COMMIT, PAGE_READWRITE) };
         if !p.is_null() {
@@ -2780,14 +2795,14 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     use crate::gpu::hitch::{note_since, Kind::Mirror};
     if !stale.is_empty() {
         let t = std::time::Instant::now();
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(addr, addr + size);
         note_since(Mirror, t, || format!("a commit of {addr:#x}+{size:#x} waiting for the guest memory's readers"));
         let t = std::time::Instant::now();
         for &(a, e) in &stale {
             for (a, e) in host_pieces(a, e).filter(|&(a, _)| !view_window(a)) {
                 let p = unsafe { VirtualAlloc(a as _, (e - a) as usize, MEM_COMMIT, PAGE_READWRITE) };
                 if !p.is_null() {
-                    unsafe { std::ptr::write_bytes(a as *mut u8, 0, (e - a) as usize) };
+                    crate::gpu::pagemap::overwritten(1, a, e - a, || unsafe { std::ptr::write_bytes(a as *mut u8, 0, (e - a) as usize) });
                 }
             }
         }
@@ -2901,7 +2916,7 @@ pub fn retry_deferred() {
             keep.push((a, e));
             continue;
         }
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(a, e);
         let _arm = crate::gpu::resident::remap_guard();
         for (a, e) in host_pieces(a, e) {
             unsafe { VirtualFree(a as _, (e - a) as usize, MEM_DECOMMIT) };
@@ -2925,6 +2940,145 @@ pub fn retry_deferred() {
 /// `os_readable`, or with the mapping table before taking this and
 /// `table_view_held` after.
 pub static GUEST_READERS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+/// Long readers of guest memory (the texture checks and the fill thread) by the range they read, instead
+/// of holding `GUEST_READERS` for all of memory: a change of the mapping elsewhere does not wait for
+/// them (`readers_out`). Of the long frames of a three hour play on a 24 GB Mac 63 of 584 were a job thread of
+/// the title giving memory back in tens of pieces, each waiting up to 4 ms for a texture's piece somewhere
+/// else (2026-12-27). `DS_NATIVE_TEX_RANGE=0`: they hold `GUEST_READERS`, as before.
+struct Reading {
+    /// Readers now, and changes that wait for one of them: (number, start, end).
+    readers: Vec<(u64, u64, u64)>,
+    waiting: Vec<(u64, u64, u64)>,
+    next: u64,
+}
+
+static READING: parking_lot::Mutex<Reading> = parking_lot::Mutex::new(Reading { readers: Vec::new(), waiting: Vec::new(), next: 0 });
+static READING_MOVED: parking_lot::Condvar = parking_lot::Condvar::new();
+
+fn overlaps(l: &[(u64, u64, u64)], start: u64, end: u64) -> bool {
+    l.iter().any(|&(_, s, e)| s < end && start < e)
+}
+
+/// Host pages are larger than the guest's: ranges are widened to this.
+const READING_UNIT: u64 = 64 << 10;
+
+fn reading_range(start: u64, end: u64) -> (u64, u64) {
+    (start & !(READING_UNIT - 1), end.saturating_add(READING_UNIT - 1) & !(READING_UNIT - 1))
+}
+
+pub fn reading_by_range() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TEX_RANGE").ok().as_deref() != Some("0"))
+}
+
+/// A long read of guest [start, end): while it lives, no mapping or protection change of that range is
+/// made. As with `GUEST_READERS`, its holder must not take `MEM`.
+pub struct RangeRead {
+    id: u64,
+    start: u64,
+    end: u64,
+}
+
+impl RangeRead {
+    pub fn new(start: u64, end: u64) -> RangeRead {
+        let (start, end) = reading_range(start, end);
+        let mut r = RangeRead { id: 0, start, end };
+        r.enter();
+        r
+    }
+
+    fn enter(&mut self) {
+        {
+            // (Changes that wait for this range go first; not for ever, should one never come to its turn.)
+            let mut l = READING.lock();
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            while overlaps(&l.waiting, self.start, self.end) {
+                if READING_MOVED.wait_until(&mut l, until).timed_out() {
+                    break;
+                }
+            }
+        }
+        // (A change under way holds this for writing: it is over once we are in the list.)
+        let _changes_out = GUEST_READERS.read();
+        let mut l = READING.lock();
+        l.next += 1;
+        self.id = l.next;
+        l.readers.push((self.id, self.start, self.end));
+    }
+
+    fn leave(&self) {
+        let mut l = READING.lock();
+        l.readers.retain(|&(id, _, _)| id != self.id);
+        if !l.waiting.is_empty() {
+            READING_MOVED.notify_all();
+        }
+    }
+
+    /// Lets the changes that wait for this range go first. Whether there were any (what is mapped is to be
+    /// looked at again).
+    pub fn yielded(&mut self) -> bool {
+        if !overlaps(&READING.lock().waiting, self.start, self.end) {
+            return false;
+        }
+        self.leave();
+        self.quiet();
+        self.enter();
+        true
+    }
+
+    /// The reader out, until nobody has changed the mapping of its range for a millisecond (25 at most). The title gives a
+    /// texture's memory back in tens of small parts one after another: with the reader back in after each, every part waited
+    /// for a piece of 4 MiB to be read, 2-4 ms each, 50-150 ms of one frame: 33 long frames of the 87 in a tour of all
+    /// levels (2026-12-28). `DS_NATIVE_TEX_QUIET=0`: back in at once, as before.
+    fn quiet(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("DS_NATIVE_TEX_QUIET").ok().as_deref() != Some("0")) {
+            return;
+        }
+        for _ in 0..25 {
+            let g = MAP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if !overlaps(&READING.lock().waiting, self.start, self.end) && untouched_since(g, self.start, self.end).is_some() {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for RangeRead {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// `GUEST_READERS` for a change of the mapping or the protection of guest [start, end): with no reader of
+/// that range left (`RangeRead`). The wait for such a one is made without the lock: its helpers may need it.
+fn readers_out(start: u64, end: u64) -> parking_lot::RwLockWriteGuard<'static, ()> {
+    let (start, end) = reading_range(start, end);
+    let mut mine = None;
+    loop {
+        let g = GUEST_READERS.write();
+        let mut l = READING.lock();
+        if !overlaps(&l.readers, start, end) {
+            if let Some(id) = mine {
+                l.waiting.retain(|&(i, _, _)| i != id);
+                READING_MOVED.notify_all();
+            }
+            return g;
+        }
+        drop(g);
+        if mine.is_none() {
+            l.next += 1;
+            let id = l.next;
+            l.waiting.push((id, start, end));
+            mine = Some(id);
+        }
+        while overlaps(&l.readers, start, end) {
+            READING_MOVED.wait(&mut l);
+        }
+    }
+}
 
 /// The texture reader (`native_rt::tex`) that last took `GUEST_READERS`: 1 a first fill, 2 the fill
 /// thread, 3 a check's points, 4 a check's whole read (0: none under way). Diagnosis only.
@@ -3154,7 +3308,8 @@ fn host_decommit(addr: u64, size: u64) {
     };
     let mut decommitted = false;
     // (Its time before the locks, in them, and in the kernel; who read guest memory as it came: the hitch line.)
-    let (ahead, by) = (t0.elapsed(), READER_AT.load(std::sync::atomic::Ordering::Relaxed));
+    let ahead = t0.elapsed();
+    let mut by = 0;
     let (mut readers, mut arm, mut free) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
     for (addr, end) in parts {
         let size = end - addr;
@@ -3168,7 +3323,8 @@ fn host_decommit(addr: u64, size: u64) {
             continue;
         }
         let t1 = std::time::Instant::now();
-        let _readers_out = GUEST_READERS.write();
+        by = by.max(READER_AT.load(std::sync::atomic::Ordering::Relaxed));
+        let _readers_out = readers_out(addr, addr + size);
         let t2 = std::time::Instant::now();
         let _arm = crate::gpu::resident::remap_guard();
         let t3 = std::time::Instant::now();
@@ -3197,7 +3353,7 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     crate::gpu::fe2::c4_release_sync(addr, size, false);
     crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_PROTECT);
     let mut old = 0u32;
-    let _readers_out = GUEST_READERS.write();
+    let _readers_out = readers_out(addr, addr + size);
     let _arm = crate::gpu::resident::remap_guard();
     let (mut ok, mut done) = (1, addr);
     for (a, e) in host_pieces(addr, addr + size) {
@@ -3370,7 +3526,7 @@ fn section_release(v: &Vma) {
     crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_DECOMMIT);
     repaged(v.start, v.size);
     {
-        let _readers_out = GUEST_READERS.write();
+        let _readers_out = readers_out(v.start, v.end());
         let _arm = crate::gpu::resident::remap_guard();
         if let Err(e) = crate::sections::unmap_view(v.start) {
             crate::warn!("mem: {e}");
@@ -3511,7 +3667,7 @@ fn section_split(v: &Vma, at: u64, why: usize) {
     use crate::sections::{self as sec, Sec};
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
     crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_PROTECT);
-    let _readers_out = GUEST_READERS.write();
+    let _readers_out = readers_out(v.start, v.end());
     let _arm = crate::gpu::resident::remap_guard();
     sec::split_begin(v.start, v.end(), why);
     let lo = at - v.start;
@@ -3612,6 +3768,7 @@ impl MemState {
     /// Removes mappings in [start, end), decommitting host pages. Reserved ranges
     /// are left reserved only if `keep_reserved`.
     pub fn unmap_range(&mut self, start: u64, end: u64) {
+        map_log(|| format!("u {start:x} {:x}", end - start));
         self.unmap_range_for(start, end, crate::sections::SPLIT_UNMAP);
     }
 
@@ -3969,6 +4126,67 @@ pub fn arena_cstr(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of the mapping does not wait for a long read elsewhere, waits for one of its own range until
+    /// that one yields or ends, and never runs beside it.
+    #[test]
+    fn long_reads_hold_up_only_their_own_range() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        let base = 0x7000_0000_0000u64;
+        let mut r = RangeRead::new(base, base + (4 << 20));
+        assert!(!r.yielded());
+        drop(readers_out(base + (8 << 20), base + (9 << 20)));
+        static CHANGED: AtomicBool = AtomicBool::new(false);
+        let t = std::thread::spawn(move || {
+            let _g = readers_out(base + (1 << 20), base + (2 << 20));
+            CHANGED.store(true, SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!CHANGED.load(SeqCst));
+        // (Another place's change goes through while that one waits.)
+        drop(readers_out(base + (8 << 20), base + (9 << 20)));
+        assert!(r.yielded());
+        assert!(CHANGED.load(SeqCst));
+        drop(r);
+        t.join().unwrap();
+        // Many of both at once: a slot is never read while it is changed.
+        static SLOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        let done = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8u64)
+                .map(|k| {
+                    s.spawn(move || {
+                        let mut n = 0u64;
+                        while std::time::Instant::now() < end {
+                            let i = (n * 7 + k) % 4;
+                            let at = base + (i << 20);
+                            let slot = &SLOTS[i as usize];
+                            if k < 4 {
+                                let mut r = RangeRead::new(at, at + (1 << 20));
+                                for _ in 0..3 {
+                                    let v = slot.load(SeqCst);
+                                    std::thread::yield_now();
+                                    assert!(v % 2 == 0 && slot.load(SeqCst) == v);
+                                    r.yielded();
+                                }
+                            } else {
+                                let _g = readers_out(at, at + (1 << 20));
+                                slot.fetch_add(1, SeqCst);
+                                std::thread::yield_now();
+                                slot.fetch_add(1, SeqCst);
+                            }
+                            n += 1;
+                        }
+                        n
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(done.iter().all(|&n| n > 100), "{done:?}");
+        let l = READING.lock();
+        assert!(l.readers.is_empty() && l.waiting.is_empty());
+    }
 
     /// The readability map asked a word at a time answers as granule by granule.
     #[test]

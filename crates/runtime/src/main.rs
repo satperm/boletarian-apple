@@ -75,6 +75,7 @@ mod tls;
 mod prepplay;
 #[cfg(target_arch = "aarch64")]
 mod propstore;
+mod cullroom;
 mod bench;
 mod quit;
 
@@ -2681,6 +2682,28 @@ fn compile_watch() {
     });
 }
 
+/// The GPU's work finished before a fatal end, as before a clean one (`end_gpu`): a process that
+/// ends with work on its queues can leave all its shared memory in the kernel until the Mac is
+/// restarted (11-12 GB after each of two crashes, 2026-12-28; none after clean ends that night). On
+/// a thread of its own with a limit: the fault may have come under a lock it needs.
+/// `DS_CRASH_GPU_END=0`: ended at once, as before.
+#[cfg(target_os = "macos")]
+fn end_gpu_bounded() {
+    if std::env::var("DS_CRASH_GPU_END").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let made = std::thread::Builder::new().name("gpu end".into()).spawn(move || {
+        ::native::gpu::end_gpu_in(2500);
+        let _ = tx.send(());
+    });
+    if made.is_ok() {
+        let ended = rx.recv_timeout(Duration::from_millis(3000)).is_ok();
+        crate::log::write(crate::log::Level::Info, format_args!("the GPU's work {} before the end", if ended { "ended" } else { "did not end in 3 s" }));
+        crate::log::try_flush();
+    }
+}
+
 pub fn fatal_exit(code: u32, reason: &str) -> ! {
     if ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         loop {
@@ -2708,6 +2731,8 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     };
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}\n{summary}"));
     crate::log::try_flush();
+    #[cfg(target_os = "macos")]
+    end_gpu_bounded();
     // The player is told (the game's window out of the way of the message).
     if let Some(w) = gpu::vk::window::get() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(w.hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE) };
@@ -3291,7 +3316,7 @@ This happens when other software takes that range. Restart the PC and try again.
     gpu::start_profiler();
     guestprof::start();
     hostload::start();
-    if std::env::var_os("DS_TEST_FAULT").is_some() {
+    if std::env::var("DS_TEST_FAULT").is_ok_and(|v| v != "3") {
         info!("DS_TEST_FAULT: writing to an invalid address from host code");
         unsafe { std::ptr::write_volatile(0x32c3be8 as *mut u64, 1) };
     }

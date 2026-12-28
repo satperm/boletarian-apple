@@ -479,6 +479,7 @@ fn paging(n: u64, hitch: bool) {
     }
     static TO: std::sync::OnceLock<Option<SyncSender<(u64, bool)>>> = std::sync::OnceLock::new();
     let to = TO.get_or_init(|| {
+        super::pagemap::start();
         if std::env::var("DS_HITCH_PAGING").ok().as_deref() == Some("0") {
             return None;
         }
@@ -487,11 +488,23 @@ fn paging(n: u64, hitch: bool) {
             .name("hitch-paging".into())
             .spawn(move || {
                 let (mut last, mut frames, mut sum) = (counts(), 0u64, [0u64; 2]);
+                let mut who = super::pagemap::who();
                 while let Ok((n, hitch)) = rx.recv() {
                     let now = counts();
                     // (The kernel's counts are 32 bits wide.)
                     let d: [u64; 2] = std::array::from_fn(|k| (now[k] as u32).wrapping_sub(last[k] as u32) as u64);
                     last = now;
+                    if super::pagemap::who_on() {
+                        let w = super::pagemap::who();
+                        if n % 600 == 0 {
+                            crate::info!("paging so far: flip {n}: {} pages: file reads {}, zeroes {}, first fills {}, whole checks {}, looks at points in {}, the residency set's {} new heaps {} (~{} of blocks not mapped; by allocator, mapped + not: {})", now[0], w[0], w[1], w[2], w[7], w[8], w[4], w[5], w[6], super::pagemap::heaps_line());
+                        }
+                        let x: [u64; 9] = std::array::from_fn(|k| w[k] - who[k]);
+                        who = w;
+                        if hitch || d[0] >= 1000 {
+                            crate::info!("paging by whom: flip {n}{}: {} pages: file reads {}, zeroes {}, first fills {}, whole checks {}, looks at points in {}, uploads {}, the residency set's {} new heaps {} (~{} of blocks not mapped)", if hitch { " (long)" } else { "" }, d[0], x[0], x[1], x[2], x[7], x[8], x[3], x[4], x[5], x[6]);
+                        }
+                    }
                     if hitch {
                         let usual = |k: usize| sum[k] as f64 / frames.max(1) as f64;
                         crate::info!("hitch paging: flip {n}: {} pages out of the compressor, {} page faults (usual frames {:.0} and {:.0})", d[0], d[1], usual(0), usual(1));

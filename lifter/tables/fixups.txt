@@ -4,6 +4,8 @@ rename 3803c00
 rename 3810710
 # the scene tree's search by name, 110 ms in one go at a boss: the same walk without a strlen at every node
 rename c5bd40
+# the end of an event listener whose making was not finished: it has no event manager yet (a read of 0x10 at a level load)
+rename d2efb0
 # the title's think lists: whether a think is in its list is read before the lock and not again under it, so two threads that take
 # one think off unlink it twice, the second time with old neighbours (a jump to 0 at a level load). Read again under the lock.
 skip Lb129e0 0 Lb12b05 & 1u)

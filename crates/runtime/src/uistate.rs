@@ -115,7 +115,7 @@ fn dump_by_vtable(dir: &std::path::Path, name: &str, vtable: u64, words_n: u64) 
     let t0 = std::time::Instant::now();
     let mut out = String::new();
     let mut n = 0;
-    sweep(vt, words_n * 4, |a, _| {
+    sweep(vt, words_n * 4, None, |a, _| {
         let words: Vec<u32> = (0..words_n).map(|i| unsafe { std::ptr::read_volatile((a + i * 4) as *const u32) }).collect();
         out += &format!("{a:#x}");
         for w in &words {
@@ -153,6 +153,8 @@ pub struct Tree {
     /// The guest ranges the nodes and their ancestors lie in (their objects merged, within the
     /// mapping each was found in; sorted): checked mapped before nodes are read (`guarded`).
     pub spans: Vec<(u64, u64)>,
+    /// What a controller needs of it (`pad_part`).
+    pub pad: Option<Arc<Tree>>,
 }
 
 impl Tree {
@@ -197,7 +199,7 @@ fn start_scan() -> bool {
             .spawn(|| {
                 let t0 = std::time::Instant::now();
                 let t = scan();
-                crate::info!("uistate: {} UI nodes ({} with children) in {} ms", t.nodes.len(), t.children.len(), t0.elapsed().as_millis());
+                crate::info!("uistate: {} UI nodes ({} with children; {} for a controller) in {} ms", t.nodes.len(), t.children.len(), t.pad.as_ref().map_or(0, |p| p.nodes.len()), t0.elapsed().as_millis());
                 *TREE.lock() = Some(Arc::new(t));
                 SCANNING.store(false, Ordering::SeqCst);
             })
@@ -205,6 +207,29 @@ fn start_scan() -> bool {
         return true;
     }
     false
+}
+
+/// Whether the whole index is kept up to date for every player, as before 2026-12-28 (`DS_MENU_SCAN=1`), and not only for
+/// one with the keyboard and mouse. Each scan reads all the title's CPU memory, 2-4 s a menu screen: on a Mac with 24 GB it
+/// took thousands of pages out of the compressor a frame, and more than half of a player's long frames fell in it.
+pub fn scan_for_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_MENU_SCAN").is_ok_and(|v| v == "1"))
+}
+
+/// The index's part for a controller, its nodes still the ones the scan found: another scan starts if not. (The index of
+/// a game is made once, at the title's first menu.)
+pub fn pad_tree() -> Option<Arc<Tree>> {
+    let pad = tree()?.pad.clone()?;
+    let vt = checked()? + NODE_VTABLE;
+    match guarded(&pad, || pad.nodes.iter().all(|&n| unsafe { std::ptr::read_volatile(n as *const u64) } == vt)) {
+        Some(true) => Some(pad),
+        Some(false) => {
+            rescan();
+            None
+        }
+        None => None,
+    }
 }
 
 /// A new scan (the old tree serves meanwhile), at most every 20 s: nodes the index misses.
@@ -300,7 +325,8 @@ impl Present {
 /// title unmaps memory while the sweep runs (two of the user's sessions ended on a read of a page
 /// unmapped 0.2-0.6 s before, 2026-11-13). A piece no longer mapped is passed over. `f` runs
 /// under the lock: it must not take the mapping table's (`mem::readable`, `mem::MEM`).
-fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
+/// `only`: of the MiB that belong to these allocators of the title's (a bit each), no others.
+fn sweep(word: u64, len: u64, only: Option<[u64; 4]>, mut f: impl FnMut(u64, (u64, u64))) {
     use std::sync::atomic::Ordering::SeqCst;
     const PIECE: u64 = 1 << 20;
     let maps: Vec<(u64, u64)> = crate::mem::MEM.lock().vmas.values().filter(|m| m.kind != crate::mem::VmaKind::Reserved && m.prot & 1 != 0).map(|m| (m.start, m.end())).collect();
@@ -311,6 +337,17 @@ fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
             let end = (c + PIECE).min(hi);
             // The piece and the bytes its last candidates reach.
             let reach = (end + len).min(hi);
+            if let Some(o) = only {
+                let has = |a: u64| {
+                    let i = crate::engine::owner(a) as usize;
+                    o[i / 64] >> (i % 64) & 1 != 0
+                };
+                if !has(c) && !has(end - 1) {
+                    c = end;
+                    tries = 0;
+                    continue;
+                }
+            }
             let g0 = crate::mem::MAP_GEN.load(SeqCst);
             if !crate::mem::host_readable(c, reach - c) {
                 c = end;
@@ -358,10 +395,23 @@ fn sweep(word: u64, len: u64, mut f: impl FnMut(u64, (u64, u64))) {
 }
 
 fn scan() -> Tree {
-    let Some(b) = checked() else { return Tree { nodes: Vec::new(), children: HashMap::new(), spans: Vec::new() } };
+    let Some(b) = checked() else { return Tree { nodes: Vec::new(), children: HashMap::new(), spans: Vec::new(), pad: None } };
     let vt = b + NODE_VTABLE;
     let mut found: Vec<(u64, (u64, u64))> = Vec::new();
-    sweep(vt, NODE_BYTES, |a, m| found.push((a, m)));
+    // (All memory the first time; then that of the allocators nodes were found in: a third of a scan's reading is enough.
+    // `DS_MENU_SCAN_ALL=1`: always all.)
+    static OWNERS: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let known = *OWNERS.lock();
+    let all = known == [0; 4] || std::env::var("DS_MENU_SCAN_ALL").is_ok_and(|v| v == "1");
+    sweep(vt, NODE_BYTES, (!all).then_some(known), |a, m| found.push((a, m)));
+    {
+        let mut by = std::collections::BTreeMap::<u8, usize>::new();
+        found.iter().for_each(|f| *by.entry(crate::engine::owner(f.0)).or_default() += 1);
+        let mut o = OWNERS.lock();
+        by.keys().for_each(|&i| o[i as usize / 64] |= 1 << (i % 64));
+        let names = crate::engine::names();
+        crate::info!("uistate: the nodes' allocators ({}): {by:?} {:?}", if all { "all memory read" } else { "theirs read" }, by.keys().map(|i| names.get(i)).collect::<Vec<_>>());
+    }
     // The pools: node objects merged within the mapping each was found in (a page's gap at most).
     let mut spans: Vec<(u64, u64)> = Vec::new();
     let mut last_map = (0, 0);
@@ -380,7 +430,7 @@ fn scan() -> Tree {
         crate::info!("uistate: the nodes' mappings: {}", names.join(", "));
     }
     let nodes: Vec<u64> = found.into_iter().map(|(a, _)| a).collect();
-    let mut t = Tree { nodes, children: HashMap::new(), spans };
+    let mut t = Tree { nodes, children: HashMap::new(), spans, pad: None };
     let children = guarded(&t, || {
         let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
         // Ancestors outside the pools (another class's containers, scene roots): readable ones
@@ -432,7 +482,42 @@ fn scan() -> Tree {
             t.spans.clear();
         }
     }
+    t.pad = guarded(&t, || pad_part(&t)).map(Arc::new);
     t
+}
+
+/// The nodes a player with a controller needs, and no others: Save and Quit to Desktop and the rows of the two bindings
+/// lists, told by the design sizes only they have, with their ancestors, their lists and three levels below. They are made
+/// with the title's first menu and stay for the session (2026-12-28). (Under `guarded`.)
+fn pad_part(t: &Tree) -> Tree {
+    let ours = |n: u64| definition_size(n).is_some_and(|(w, h)| h == crate::quit::BUTTON_HEIGHT || w == crate::pcsettings::bindings::KEYS_WIDTH || w == crate::pcsettings::bindings::PAD_WIDTH);
+    let nodes: Vec<u64> = t.nodes.iter().copied().filter(|&n| ours(n)).collect();
+    let mut keep: std::collections::BTreeSet<u64> = nodes.iter().copied().collect();
+    let mut children = HashMap::new();
+    let mut level: Vec<u64> = nodes.iter().copied().chain(nodes.iter().map(|&n| parent(n)).filter(|&p| p != 0)).collect();
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for n in level {
+            if let Some(k) = t.children.get(&n) {
+                keep.extend(k);
+                next.extend(k);
+                children.insert(n, k.clone());
+            }
+        }
+        level = next;
+    }
+    for &n in &nodes {
+        let mut a = parent(n);
+        for _ in 0..64 {
+            if a == 0 || !t.holds(a) {
+                break;
+            }
+            keep.insert(a);
+            a = parent(a);
+        }
+    }
+    let spans = keep.into_iter().map(|a| (a, a + NODE_BYTES)).collect();
+    Tree { nodes, children, spans, pad: None }
 }
 
 /// Runs `f` with the node pools held mapped: each pool checked in the mapping table, then `f`

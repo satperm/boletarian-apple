@@ -47,6 +47,7 @@ static NSMutableIndexSet *in_set; // the heaps the residency set has
 static uint16_t *mapped_in;
 static uint32_t mapped_cap;
 static NSMutableIndexSet *leaving;
+static double *empty_at; // when a heap's last mapped block went (as long as `mapped_in`)
 static uint64_t n_left;
 // A bit a host page of each place: handed to the title before, so not zero by itself. A new heap's
 // memory takes no pages until something touches it (or the residency set takes the heap in), and the
@@ -95,11 +96,74 @@ static void count_mapped(uint64_t b, int by) {
         uint32_t n = MAX(2 * mapped_cap, h + 256);
         mapped_in = realloc(mapped_in, n * sizeof *mapped_in);
         memset(mapped_in + mapped_cap, 0, (n - mapped_cap) * sizeof *mapped_in);
+        empty_at = realloc(empty_at, n * sizeof *empty_at);
+        memset(empty_at + mapped_cap, 0, (n - mapped_cap) * sizeof *empty_at);
         mapped_cap = n;
     }
     mapped_in[h] += by;
-    if (!mapped_in[h]) [leaving addIndex:h];
+    if (!mapped_in[h]) [leaving addIndex:h], empty_at[h] = now_s();
     else if (by > 0) [leaving removeIndex:h];
+}
+
+// (`DS_PAGE_WHO=1`, diagnosis:) the pages in the compressor of a heap that goes into the residency set, which takes them all
+// out of it: [heaps, their pages in the compressor, of those about the share of blocks the mirror has not mapped]. (Under the lock.)
+extern kern_return_t mach_vm_page_range_query(vm_map_t, mach_vm_offset_t, mach_vm_size_t, mach_vm_address_t, mach_vm_size_t *);
+static uint64_t who[3];
+static uint32_t came[4096][2], came_n;
+static uint8_t came_out[4096][64]; // (compressed pages of each block of such a heap)
+void (*vkm_page_who_block)(uint64_t g, uint32_t pages, uint32_t is_mapped); // (told of each block of theirs with any)
+static void count_in(uint32_t h) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("DS_PAGE_WHO"); on = v && strcmp(v, "0"); }
+    if (!on || h >= views.count) return;
+    int d[256 * 4];
+    mach_vm_size_t n = MIN(hb * 4, 1024);
+    if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)views[h].contents, n * HPAGE, (mach_vm_address_t)d, &n)) return;
+    uint32_t out = 0;
+    for (uint64_t i = 0; i < n; i++) out += !(d[i] & VM_PAGE_QUERY_PAGE_PRESENT) && (d[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT);
+    who[0]++, who[1] += out;
+    // (How long ago such heaps left: heaps and their packed pages under 5, 20, 60, 180 s, longer, never in the set.)
+    static uint64_t ago[6][2], said;
+    double s = h < mapped_cap && empty_at[h] ? now_s() - empty_at[h] : -1;
+    int k = s < 0 ? 5 : s < 5 ? 0 : s < 20 ? 1 : s < 60 ? 2 : s < 180 ? 3 : 4;
+    ago[k][0]++, ago[k][1] += out;
+    if (who[1] / 20000 != said) said = who[1] / 20000, vkm_log("vkmtl: alias: heaps back in the set and their packed pages, gone under 5 s %llu %llu, 20 s %llu %llu, 60 s %llu %llu, 180 s %llu %llu, longer %llu %llu, never there %llu %llu; %u heaps in it", ago[0][0], ago[0][1], ago[1][0], ago[1][1], ago[2][0], ago[2][1], ago[3][0], ago[3][1], ago[4][0], ago[4][1], ago[5][0], ago[5][1], (unsigned)in_set.count);
+    if (came_n >= 4096) return;
+    memset(came_out[came_n], 0, 64);
+    for (uint64_t i = 0; i < n && i < 256; i++) came_out[came_n][i / 4] += !(d[i] & VM_PAGE_QUERY_PAGE_PRESENT) && (d[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT);
+    came[came_n][0] = h, came[came_n++][1] = out;
+}
+// Of the block at `g`: 4 when the mirror maps it, + 8 when its heap is resident; or -1.
+// (Diagnosis, `DS_PAGE_WHO`.)
+int vkm_alias_state(uint64_t g) {
+    uint64_t b = (g - win_lo) / BLOCK;
+    if (g < win_lo || g >= win_hi) return -1;
+    os_unfair_lock_lock(&lock);
+    uint32_t s = slot_of[b];
+    int r = !s || !live[b] ? -1 : (mapped[b] && !off[b] ? 4 : 0) | ([in_set containsIndex:(s - 1) / hb] ? 8 : 0);
+    os_unfair_lock_unlock(&lock);
+    return r;
+}
+void vkm_page_who(uint64_t out[3]) {
+    os_unfair_lock_lock(&lock);
+    // (Of the heaps that came since the last look: the share of their blocks the mirror has mapped none of by now.)
+    for (uint32_t i = 0; i < came_n; i++) {
+        uint32_t m = came[i][0] < mapped_cap ? mapped_in[came[i][0]] : 0;
+        who[2] += (uint64_t)came[i][1] * (hb - MIN(m, hb)) / hb;
+    }
+    if (came_n && vkm_page_who_block) {
+        static uint16_t *at;
+        if (!at) at = malloc(65536 * sizeof *at);
+        memset(at, 0, 65536 * sizeof *at);
+        for (uint32_t i = 0; i < came_n; i++) if (came[i][0] < 65536) at[came[i][0]] = (uint16_t)(i + 1);
+        for (uint64_t b = 0; b < (win_hi - win_lo) / BLOCK; b++) {
+            uint32_t s = slot_of[b], h = s ? (s - 1) / hb : 0, k = s && h < 65536 ? at[h] : 0;
+            if (k && (s - 1) % hb < 64 && came_out[k - 1][(s - 1) % hb]) vkm_page_who_block(win_lo + b * BLOCK, came_out[k - 1][(s - 1) % hb], mapped[b] && !off[b]);
+        }
+    }
+    came_n = 0;
+    for (int i = 0; i < 3; i++) out[i] = who[i];
+    os_unfair_lock_unlock(&lock);
 }
 
 // The heaps with no mapped block left, out of the residency set. (Outside the lock; the set's
@@ -159,15 +223,44 @@ static uint32_t take_dead(uint32_t *was) {
 
 // Places zeroed before they are wanted. The title commits under one lock of its own, so every thread that wants memory
 // waits for the zeroes: 123 MiB of them, 21 ms, inside one frame where 1-1 streams (2026-12-27). A thread of its own takes a
-// block's place when `take_dead` would give it away, zeroes it and keeps up to `READY_MAX` such.
+// block's place when `take_dead` would give it away, zeroes it and keeps up to `ready_max` such.
+// As many as the title gives back (2 GiB, `VKM_ALIAS_READY=<blocks>`; 4096 before): what is not zeroed soon macOS packs as
+// it is, and it comes out of the compressor only to be written over. In a short tour as a 24 GB Mac 616 of 1,065 thousand
+// pages zeroed came from there, and 1.2 GiB of blocks given back waited with their old bytes (2026-12-28).
 // `VKM_ALIAS_AHEAD=0`: zeroed at the commit, as before.
 typedef struct { uint32_t slot, was; } Ready;
-#define READY_MAX 4096 // 256 MiB
+#define READY_MAX 65536
 static Ready ready[READY_MAX];
+static uint32_t ready_max(void) {
+    static uint32_t n;
+    if (!n) { const char *v = getenv("VKM_ALIAS_READY"); n = v && atoi(v) > 0 ? MIN((uint32_t)atoi(v), READY_MAX) : 32768; }
+    return n;
+}
 static uint32_t n_ready;
 static uint64_t n_ahead;
 static char *block_ptr(uint32_t s);
 static BOOL lazy_on(void);
+// [p, p + n), whole host pages, made zero. (Not by `MADV_ZERO`, which drops pages out of the compressor unread: one run of
+// two ended with a GPU that took no work, 2026-12-28.)
+static void wipe(char *p, uint64_t n) {
+    static _Atomic int who_on = -1;
+    static _Atomic uint64_t packed, all, took;
+    if (who_on < 0) { const char *w = getenv("DS_PAGE_WHO"); who_on = w && strcmp(w, "0"); }
+    uint64_t t = 0;
+    if (who_on) {
+        int d[BLOCK / HPAGE];
+        mach_vm_size_t c = MIN(n, BLOCK) / HPAGE;
+        if (!mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)p, c * HPAGE, (mach_vm_address_t)d, &c))
+            for (uint64_t i = 0; i < c; i++) packed += !(d[i] & VM_PAGE_QUERY_PAGE_PRESENT) && (d[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT);
+        t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+    memset(p, 0, n);
+    if (who_on) {
+        took += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t;
+        uint64_t was = atomic_fetch_add(&all, n / HPAGE);
+        if (was / 16384 != (was + n / HPAGE) / 16384) vkm_log("vkmtl: alias: %llu pages made zero in %.1f ms, %llu of them from the compressor; %u blocks given back wait", was + n / HPAGE, took / 1e6, packed, dead_n);
+    }
+}
 static BOOL ahead_on(void) {
     static int on = -1;
     if (on < 0) { const char *v = getenv("VKM_ALIAS_AHEAD"); on = !(v && !strcmp(v, "0")); }
@@ -180,13 +273,13 @@ static void *zero_ahead(void *x) {
         uint32_t was = 0, s = 0;
         char *p = NULL;
         os_unfair_lock_lock(&lock);
-        if (n_ready < READY_MAX && (s = take_dead(&was))) p = block_ptr(s);
+        if (n_ready < ready_max() && (s = take_dead(&was))) p = block_ptr(s);
         os_unfair_lock_unlock(&lock);
         if (!s) {
             usleep(50000);
             continue;
         }
-        memset(p, 0, BLOCK);
+        wipe(p, BLOCK);
         os_unfair_lock_lock(&lock);
         used[s - 1] = 0;
         ready[n_ready++] = (Ready){s, was};
@@ -326,7 +419,7 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
             STEP(C_PLACE);
             if (took && mapped[b] && !off[b] && bind_q) {
                 map_tile(b, took);
-                if (![in_set containsIndex:(took - 1) / hb]) [in_set addIndex:(took - 1) / hb], [late_heaps addObject:heaps[(took - 1) / hb]];
+                if (![in_set containsIndex:(took - 1) / hb]) count_in((took - 1) / hb), [in_set addIndex:(took - 1) / hb], [late_heaps addObject:heaps[(took - 1) / hb]];
             }
             STEP(C_TILE);
             if (!live[b]) n_live++, come_at[b] = now_s() - start_s;
@@ -340,7 +433,7 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
                 uint8_t *u = &used[slot_of[b] - 1], want = 0;
                 for (uint64_t x = p; x < e; x += HPAGE) want |= 1 << ((x - win_lo) % BLOCK / HPAGE);
                 if (!(*u & want) && (!mapped[b] || clean) && lazy_on()) n_spared += (e - p) / HPAGE;
-                else memset(src + (p - win_lo) % BLOCK, 0, e - p), cost[C_BYTES] += e - p;
+                else wipe(src + (p - win_lo) % BLOCK, e - p), cost[C_BYTES] += e - p;
                 STEP(C_ZERO);
                 *u |= want;
                 mach_vm_address_t t = p;
@@ -434,7 +527,7 @@ id<MTLHeap> vkm_alias_block(VkmDevice *d, uint64_t g, uint64_t *tile) {
     if (s) *tile = (s - 1) % hb;
     else if (!off[b]) asked[b] = 1, *tile = UINT64_MAX;
     if (!off[b] && !mapped[b]) mapped[b] = 1, count_mapped(b, 1);
-    if (add) [in_set addIndex:(s - 1) / hb];
+    if (add) count_in((s - 1) / hb), [in_set addIndex:(s - 1) / hb];
     if (add) vkm_resident_add(d, h);
     os_unfair_lock_unlock(&lock);
     return h;
