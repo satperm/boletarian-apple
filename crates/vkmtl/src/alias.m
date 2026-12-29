@@ -21,7 +21,7 @@ extern kern_return_t mach_vm_remap(vm_map_t, mach_vm_address_t *, mach_vm_size_t
 // little that a 24 GB one refused the GPU after 40 minutes of play (2026-12-26): of 11 GB of heaps wired
 // the GPU had touched 4.6 GB in the last two seconds. So: smaller heaps, each let go of on its own, and the pages the GPU
 // leaves alone given back sooner (the runtime's `mirror_rounds`).
-#define SMALL_HEAP_MB 2
+#define SMALL_HEAP_MB 1
 BOOL vkm_small_mac(void) {
     static int small = -1;
     if (small < 0) {
@@ -133,6 +133,50 @@ static void count_in(uint32_t h) {
     for (uint64_t i = 0; i < n && i < 256; i++) came_out[came_n][i / 4] += !(d[i] & VM_PAGE_QUERY_PAGE_PRESENT) && (d[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT);
     came[came_n][0] = h, came[came_n++][1] = out;
 }
+// Heaps on their way into the residency set, their packed pages brought back here first, by several threads. The kernel does it
+// alone and one page after another when it wires them, with the GPU waiting: 30-39 thousand pages, 76-90 ms, in the longest
+// frames of 109 minutes of play on a 24 GB Mac (2026-12-28), where the hero came back to a place left a minute before.
+// `VKM_ALIAS_WARM=0`: left to the kernel, as before 2026-12-29.
+static uint64_t ns(void);
+static uint32_t *warm;
+static uint32_t warm_n, warm_cap;
+static void warm_add(uint32_t h) { // (under the lock, before the heap is added to the set's list)
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VKM_ALIAS_WARM"); on = !(v && !strcmp(v, "0")); }
+    if (!on) return;
+    if (warm_n == warm_cap) warm_cap = MAX(2 * warm_cap, 256), warm = realloc(warm, warm_cap * sizeof *warm);
+    warm[warm_n++] = h;
+}
+// (On the thread that commits the set, right before it.) `ms`, `pages`: what it took and found.
+uint32_t vkm_alias_warm(double *ms, uint32_t *pages) {
+    *ms = 0, *pages = 0;
+    os_unfair_lock_lock(&lock);
+    uint32_t n = warm_n;
+    char **at = n ? malloc(n * sizeof *at) : NULL;
+    for (uint32_t i = 0; i < n; i++) at[i] = views[warm[i]].contents;
+    warm_n = 0;
+    os_unfair_lock_unlock(&lock);
+    if (!n) return 0;
+    uint64_t t0 = ns();
+    __block _Atomic uint32_t got = 0;
+    const uint64_t np = MIN(hb * 4, 1024);
+    // (Eight heaps a turn: a few hundred heaps make some tens of turns.)
+    dispatch_apply((n + 7) / 8, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+        int d[1024];
+        uint32_t c = 0;
+        for (size_t i = k * 8; i < MIN(k * 8 + 8, (size_t)n); i++) {
+            mach_vm_size_t m = np;
+            if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)at[i], np * HPAGE, (mach_vm_address_t)d, &m)) continue;
+            for (uint64_t p = 0; p < m; p++)
+                if (!(d[p] & VM_PAGE_QUERY_PAGE_PRESENT) && (d[p] & VM_PAGE_QUERY_PAGE_PAGED_OUT)) (void)*(volatile char *)(at[i] + p * HPAGE), c++;
+        }
+        got += c;
+    });
+    free(at);
+    *pages = got, *ms = (ns() - t0) / 1e6;
+    return n;
+}
+
 // Of the block at `g`: 4 when the mirror maps it, + 8 when its heap is resident; or -1.
 // (Diagnosis, `DS_PAGE_WHO`.)
 int vkm_alias_state(uint64_t g) {
@@ -184,13 +228,16 @@ static void let_go(void) {
     os_unfair_lock_unlock(&lock);
 }
 
-// The mirror's tile of block `b` mapped to its place, or unmapped (`slot` 0). (Under the lock.)
-static void map_tile(uint64_t b, uint32_t slot) {
-    if (!bind_q || !bind_buf || !mapped[b] || off[b]) return;
+// The mirror's tiles of `n` blocks from `b` mapped to their places from `slot` on, or unmapped (`slot` 0). (Under the lock.)
+static void map_tiles(uint64_t b, uint32_t slot, uint64_t n) {
     vkm_end_gate();
     MTL4UpdateSparseBufferMappingOperation op = {slot ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap,
-                                                 NSMakeRange((win_lo - mirror_base) / BLOCK + b, 1), slot ? (slot - 1) % hb : 0};
+                                                 NSMakeRange((win_lo - mirror_base) / BLOCK + b, n), slot ? (slot - 1) % hb : 0};
     [bind_q updateBufferMappings:bind_buf heap:slot ? heaps[(slot - 1) / hb] : nil operations:&op count:1];
+}
+static void map_tile(uint64_t b, uint32_t slot) {
+    if (!bind_q || !bind_buf || !mapped[b] || off[b]) return;
+    map_tiles(b, slot, 1);
 }
 
 // The place of a block given back at least `KEEP_S` ago, or 0. (Under the lock.)
@@ -266,10 +313,90 @@ static BOOL ahead_on(void) {
     if (on < 0) { const char *v = getenv("VKM_ALIAS_AHEAD"); on = !(v && !strcmp(v, "0")); }
     return on;
 }
+
+// A heap for each piece of the guest's addresses. A block took the place given back last, wherever that was, so what the GPU
+// maps lay strewn: 2.7 GiB of the title's memory by its addresses, in pieces of 2 MiB, in 6.3 GiB of heaps of that size (the
+// M5 Pro after 100 minutes, 2026-12-28), and the residency set wires whole heaps: 60-80 % of the pages it brought out of the
+// compressor nothing had asked for. Now the blocks of one piece lie in one heap, each at its own place in it (`home_of`);
+// one given back is zeroed there and stays the piece's, and a heap with none of its blocks left goes to another piece.
+// So a commit's blocks are neighbours in the heap too, and take one mapping, not one each.
+// Only on a Mac with little memory (`vkm_small_mac`): the holes of the pieces stay in their heaps, zeroed but counted as ours,
+// and with heaps of 4 MiB the benchmark's 17 places took 26.3 GB, not 21.6, with the same frame times (2026-12-29).
+// `VKM_ALIAS_HOME=0`: any place for any block, as before 2026-12-29; `=1`: by addresses on any Mac.
+static uint32_t *home_of;   // a piece's heap + 1
+static uint32_t *last_home; // by heap: the piece it was before this one + 1 (for `from`)
+static uint16_t *held_in;   // by heap: blocks that have their place there
+static uint32_t *free_heap; // heaps of no piece
+static uint32_t held_cap, n_free_heap;
+static _Atomic uint32_t busy; // the place the zeroing thread is at (it holds no lock then)
+static BOOL home_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VKM_ALIAS_HOME"); on = (v ? strcmp(v, "0") != 0 : vkm_small_mac()) && ahead_on() && reuse_on() && lazy_on(); }
+    return on;
+}
+static BOOL add_heap(void);
+// The place of block `b` in its piece's heap (0: no memory). `*clean`: nothing was there since it was zero. (Under the lock.)
+static uint32_t home_place(uint64_t b, uint32_t *was, BOOL *clean) {
+    uint64_t w = b / hb;
+    if (!home_of[w]) {
+        if (n_free_heap) home_of[w] = free_heap[--n_free_heap] + 1;
+        else if (add_heap()) home_of[w] = (uint32_t)heaps.count;
+        else return 0;
+    }
+    uint32_t h = home_of[w] - 1, s = h * hb + (uint32_t)(b % hb) + 1;
+    held_in[h]++;
+    if (last_home[h]) *was = (last_home[h] - 1) * hb + (uint32_t)(b % hb) + 1, n_taken++;
+    else n_blocks++;
+    *clean = !used[s - 1];
+    return s;
+}
+// Block `b`'s place is being zeroed now: waited for (some microseconds). (Under the lock, let go meanwhile.)
+static void home_wait(uint64_t b) {
+    uint32_t h;
+    while (busy && (h = home_of[b / hb]) && busy == (h - 1) * hb + (uint32_t)(b % hb) + 1) {
+        os_unfair_lock_unlock(&lock);
+        usleep(10);
+        os_unfair_lock_lock(&lock);
+    }
+}
+// The next block given back `KEEP_S` ago: its place zeroed, its heap free with its last one. NO: none is due.
+static BOOL home_clean(void) {
+    os_unfair_lock_lock(&lock);
+    uint32_t was = 0, s = take_dead(&was);
+    uint8_t dirty = s ? used[s - 1] : 0;
+    busy = s;
+    os_unfair_lock_unlock(&lock);
+    if (!s) return NO;
+    char *p = block_ptr(s);
+    for (uint32_t i = 0; i < BLOCK / HPAGE;) {
+        uint32_t e = i;
+        while (e < BLOCK / HPAGE && dirty >> e & 1) e++;
+        if (e > i) wipe(p + i * HPAGE, (e - i) * HPAGE);
+        i = e + 1;
+    }
+    os_unfair_lock_lock(&lock);
+    used[s - 1] = 0;
+    busy = 0;
+    n_ahead++;
+    uint32_t h = (s - 1) / hb;
+    uint64_t w = (was - 1) / hb;
+    if (!--held_in[h] && home_of[w] == h + 1) home_of[w] = 0, last_home[h] = (uint32_t)w + 1, free_heap[n_free_heap++] = h;
+    os_unfair_lock_unlock(&lock);
+    return YES;
+}
+
+static void let_go(void);
 static void *zero_ahead(void *x) {
     (void)x;
     pthread_setname_np("vkmtl.zeroes");
+    while (home_on()) {
+        VKM_POOL
+        if (home_clean()) continue;
+        let_go();
+        usleep(50000);
+    }
     for (;;) {
+        VKM_POOL
         uint32_t was = 0, s = 0;
         char *p = NULL;
         os_unfair_lock_lock(&lock);
@@ -311,6 +438,7 @@ void vkm_alias_window(uint64_t lo, uint64_t hi, uint64_t base) {
     gone_at = calloc((hi - lo) / BLOCK, sizeof *gone_at);
     come_at = calloc((hi - lo) / BLOCK, sizeof *come_at);
     from = calloc((hi - lo) / BLOCK, sizeof *from);
+    home_of = calloc((hi - lo) / BLOCK, sizeof *home_of);
     late_heaps = [NSMutableArray new];
     heaps = [NSMutableArray new], views = [NSMutableArray new], in_set = [NSMutableIndexSet new], leaving = [NSMutableIndexSet new];
     if (vkm_small_mac()) hb = 16 * SMALL_HEAP_MB;
@@ -361,6 +489,71 @@ static void burst_end(uint64_t now) { // (under the lock)
     burst_from = now;
 }
 
+// One heap more, none of its places given. (Under the lock.)
+static BOOL add_heap(void) {
+    static id<MTLDevice> dev;
+    if (!dev) dev = MTLCreateSystemDefaultDevice();
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypePlacement;
+    hd.storageMode = MTLStorageModeShared;
+    hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    hd.size = hb * BLOCK;
+    hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+    id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
+    id<MTLBuffer> v = [h newBufferWithLength:hb * BLOCK options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked offset:0];
+    if (!v) return NO;
+    [heaps addObject:h], [views addObject:v];
+    if (heaps.count * hb > used_cap) {
+        used = realloc(used, 2 * heaps.count * hb);
+        memset(used + used_cap, 0, 2 * heaps.count * hb - used_cap);
+        used_cap = (uint32_t)(2 * heaps.count * hb);
+    }
+    if (heaps.count > held_cap) {
+        uint32_t n = MAX(2 * held_cap, 1024);
+        held_in = realloc(held_in, n * sizeof *held_in), last_home = realloc(last_home, n * sizeof *last_home), free_heap = realloc(free_heap, n * sizeof *free_heap);
+        memset(held_in + held_cap, 0, (n - held_cap) * sizeof *held_in), memset(last_home + held_cap, 0, (n - held_cap) * sizeof *last_home);
+        held_cap = n;
+    }
+    // (Pages there already are not new ones: not taken for zero. None were met.)
+    char *in = malloc(hb * BLOCK / HPAGE);
+    int no = mincore(v.contents, hb * BLOCK, in);
+    for (uint32_t i = 0; i < hb * BLOCK / HPAGE; i++)
+        if (no || (in[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) used[(heaps.count - 1) * hb + i / 4] |= 1 << i % 4;
+    free(in);
+    return YES;
+}
+
+// The game's memory [g, g + n) is about to be read (a texture's first fill): its packed pages brought back by several threads
+// meanwhile. (Through the heaps' own addresses, which stay whatever the title does with its own.) One thread unpacked 34 thousand
+// pages of one texture in 227 ms of a 254 ms frame (as a 24 GB Mac, 2026-12-29). `VKM_ALIAS_WARM=0`: not.
+void vkm_alias_warm_guest(uint64_t g, uint64_t n) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VKM_ALIAS_WARM"); on = !(v && !strcmp(v, "0")); }
+    if (!on || !win_hi || g < win_lo || g + n > win_hi || !n) return;
+    uint64_t b0 = (g - win_lo) / BLOCK, b1 = (g + n - 1 - win_lo) / BLOCK + 1;
+    char **at = malloc((b1 - b0) * sizeof *at);
+    uint32_t c = 0;
+    os_unfair_lock_lock(&lock);
+    for (uint64_t b = b0; b < b1; b++) if (slot_of[b] && live[b]) at[c++] = block_ptr(slot_of[b]);
+    os_unfair_lock_unlock(&lock);
+    if (!c) { free(at); return; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        dispatch_apply((c + 31) / 32, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+            for (size_t i = k * 32, e = MIN(i + 32, (size_t)c); i < e;) {
+                size_t j = i + 1; // (neighbours in the heap asked about at once)
+                while (j < e && at[j] == at[j - 1] + BLOCK) j++;
+                int d[128];
+                mach_vm_size_t m = (j - i) * 4;
+                if (!mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)at[i], m * HPAGE, (mach_vm_address_t)d, &m))
+                    for (uint64_t p = 0; p < m; p++)
+                        if (!(d[p] & VM_PAGE_QUERY_PAGE_PRESENT) && (d[p] & VM_PAGE_QUERY_PAGE_PAGED_OUT)) (void)*(volatile char *)(at[i] + p * HPAGE);
+                i = j;
+            }
+        });
+        free(at);
+    });
+}
+
 // [a, a + n) committed by the title: its host pages in the window mapped from the heaps, zeroed
 // where they were not committed already. 0, or the first address left as it was.
 uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
@@ -372,41 +565,38 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
     burst_end(ns());
     cost[C_CALLS]++;
     STEP(C_LOCK);
+    const BOOL home = home_on();
+    // (`home`: pages next to each other here and in the heap take one mapping, tiles next to each other one operation.)
+    uint64_t rt = 0, rn = 0, tb = 0, tn = 0;
+    char *rs = NULL;
+    uint32_t ts = 0;
+#define FLUSH_RUN()                                                                                                                                                   \
+    do {                                                                                                                                                              \
+        mach_vm_address_t t_ = rt;                                                                                                                                    \
+        vm_prot_t c_ = 0, m_ = 0;                                                                                                                                     \
+        if (rn && mach_vm_remap(mach_task_self(), &t_, rn, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (mach_vm_address_t)rs, FALSE, &c_, &m_, VM_INHERIT_NONE)) \
+            bad = bad ? MIN(bad, rt) : rt, n_failed++;                                                                                                                \
+        if (rn) cost[C_RUNS]++;                                                                                                                                       \
+        rn = 0;                                                                                                                                                       \
+    } while (0)
+#define FLUSH_TILES()                       \
+    do {                                    \
+        if (tn) map_tiles(tb, ts, tn);      \
+        tn = 0;                             \
+    } while (0)
     @autoreleasepool {
-        static id<MTLDevice> dev;
-        if (!dev) dev = MTLCreateSystemDefaultDevice();
         for (uint64_t p = lo; p < hi && !bad;) {
             uint64_t b = (p - win_lo) / BLOCK, end = MIN(hi, win_lo + (b + 1) * BLOCK);
             uint32_t was = 0;
             BOOL clean = NO; // (zeroed ahead, and this block's from here on: nothing the GPU did there before)
-            uint32_t took = slot_of[b] ? 0 : take_place(&was, &clean);
+            if (home) home_wait(b);
+            uint32_t took = slot_of[b] ? 0 : home ? home_place(b, &was, &clean) : take_place(&was, &clean);
+            if (home && !took && !slot_of[b]) { bad = p; break; }
             if (!slot_of[b]) from[b] = was;
             if (took) {
                 slot_of[b] = took;
             } else if (!slot_of[b]) {
-                if (next_slot / hb >= heaps.count) {
-                    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
-                    hd.type = MTLHeapTypePlacement;
-                    hd.storageMode = MTLStorageModeShared;
-                    hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = hb * BLOCK;
-                    hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
-                    id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
-                    id<MTLBuffer> v = [h newBufferWithLength:hb * BLOCK options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked offset:0];
-                    if (!v) { bad = p; break; }
-                    [heaps addObject:h], [views addObject:v];
-                    if (heaps.count * hb > used_cap) {
-                        used = realloc(used, 2 * heaps.count * hb);
-                        memset(used + used_cap, 0, 2 * heaps.count * hb - used_cap);
-                        used_cap = (uint32_t)(2 * heaps.count * hb);
-                    }
-                    // (Pages there already are not new ones: not taken for zero. None were met.)
-                    char *in = malloc(hb * BLOCK / HPAGE);
-                    int no = mincore(v.contents, hb * BLOCK, in);
-                    for (uint32_t i = 0; i < hb * BLOCK / HPAGE; i++)
-                        if (no || (in[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) used[(heaps.count - 1) * hb + i / 4] |= 1 << i % 4;
-                    free(in);
-                }
+                if (next_slot / hb >= heaps.count && !add_heap()) { bad = p; break; }
                 slot_of[b] = ++next_slot;
                 n_blocks++;
                 took = next_slot;
@@ -418,8 +608,13 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
             cost[C_BLOCKS]++;
             STEP(C_PLACE);
             if (took && mapped[b] && !off[b] && bind_q) {
-                map_tile(b, took);
-                if (![in_set containsIndex:(took - 1) / hb]) count_in((took - 1) / hb), [in_set addIndex:(took - 1) / hb], [late_heaps addObject:heaps[(took - 1) / hb]];
+                if (home && tn && tb + tn == b && ts + tn == took && (ts - 1) / hb == (took - 1) / hb) tn++;
+                else {
+                    FLUSH_TILES();
+                    tb = b, ts = took, tn = 1;
+                }
+                if (!home) FLUSH_TILES();
+                if (![in_set containsIndex:(took - 1) / hb]) count_in((took - 1) / hb), warm_add((took - 1) / hb), [in_set addIndex:(took - 1) / hb], [late_heaps addObject:heaps[(took - 1) / hb]];
             }
             STEP(C_TILE);
             if (!live[b]) n_live++, come_at[b] = now_s() - start_s;
@@ -436,6 +631,17 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
                 else wipe(src + (p - win_lo) % BLOCK, e - p), cost[C_BYTES] += e - p;
                 STEP(C_ZERO);
                 *u |= want;
+                if (home) {
+                    char *from_ = src + (p - win_lo) % BLOCK;
+                    if (rn && rt + rn == p && rs + rn == from_ && ((p - win_lo) / BLOCK) % hb) rn += e - p;
+                    else {
+                        FLUSH_RUN();
+                        rt = p, rs = from_, rn = e - p;
+                    }
+                    STEP(C_MAP);
+                    p = e;
+                    continue;
+                }
                 mach_vm_address_t t = p;
                 vm_prot_t cur = 0, max = 0;
                 if (mach_vm_remap(mach_task_self(), &t, e - p, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (mach_vm_address_t)(src + (p - win_lo) % BLOCK), FALSE, &cur, &max, VM_INHERIT_NONE)) { bad = p; n_failed++; break; }
@@ -444,7 +650,13 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
                 p = e;
             }
         }
+        FLUSH_RUN();
+        STEP(C_MAP);
+        FLUSH_TILES();
+        STEP(C_TILE);
     }
+#undef FLUSH_RUN
+#undef FLUSH_TILES
     NSArray<id<MTLHeap>> *add = late_heaps.count ? late_heaps.copy : nil;
     [late_heaps removeAllObjects];
     VkmDevice *d = bind_dev;
@@ -527,7 +739,7 @@ id<MTLHeap> vkm_alias_block(VkmDevice *d, uint64_t g, uint64_t *tile) {
     if (s) *tile = (s - 1) % hb;
     else if (!off[b]) asked[b] = 1, *tile = UINT64_MAX;
     if (!off[b] && !mapped[b]) mapped[b] = 1, count_mapped(b, 1);
-    if (add) count_in((s - 1) / hb), [in_set addIndex:(s - 1) / hb];
+    if (add) count_in((s - 1) / hb), warm_add((s - 1) / hb), [in_set addIndex:(s - 1) / hb];
     if (add) vkm_resident_add(d, h);
     os_unfair_lock_unlock(&lock);
     return h;

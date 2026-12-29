@@ -30,6 +30,7 @@ static BOOL is_image_kind(VkDescriptorType t) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateDescriptorSetLayout(VkDevice dv, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
+    VKM_POOL
     (void)dv, (void)a;
     NSMutableData *bs = [NSMutableData dataWithLength:sizeof(VkmBinding) * ci->bindingCount];
     VkmBinding *b = bs.mutableBytes;
@@ -47,6 +48,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateDescriptorSetLayout(VkDevice dv, const 
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyDescriptorSetLayout(VkDevice dv, VkDescriptorSetLayout l, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(l);
 }
@@ -66,23 +68,27 @@ VKAPI_ATTR void VKAPI_CALL vkm_GetDescriptorSetLayoutSupport(VkDevice dv, const 
 @end
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateDescriptorPool(VkDevice dv, const VkDescriptorPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorPool *out) {
+    VKM_POOL
     (void)dv, (void)ci, (void)a;
     *out = VKM_NEW(VkDescriptorPool, [VkmPool new]);
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyDescriptorPool(VkDevice dv, VkDescriptorPool p, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(p);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_ResetDescriptorPool(VkDevice dv, VkDescriptorPool p, VkDescriptorPoolResetFlags f) {
+    VKM_POOL
     (void)dv, (void)p, (void)f;
     VKM_TODO("vkResetDescriptorPool (sets are freed one by one)");
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_AllocateDescriptorSets(VkDevice dv, const VkDescriptorSetAllocateInfo *ai, VkDescriptorSet *out) {
+    VKM_POOL
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     const VkDescriptorSetVariableDescriptorCountAllocateInfo *var = NULL;
     for (const VkBaseInStructure *s = ai->pNext; s; s = s->pNext)
@@ -113,6 +119,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_AllocateDescriptorSets(VkDevice dv, const VkD
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_FreeDescriptorSets(VkDevice dv, VkDescriptorPool p, uint32_t n, const VkDescriptorSet *sets) {
+    VKM_POOL
     (void)p;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     for (uint32_t i = 0; i < n; i++) {
@@ -145,6 +152,7 @@ static void put_id(VkmSet *s, uint32_t binding, uint32_t elem, uint64_t rid, BOO
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_UpdateDescriptorSets(VkDevice dv, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
+    VKM_POOL
     (void)dv;
     for (uint32_t i = 0; i < nw; i++) {
         VkmSet *s = VKM_GET(VkmSet, w[i].dstSet);
@@ -189,6 +197,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_UpdateDescriptorSets(VkDevice dv, uint32_t nw, co
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreatePipelineLayout(VkDevice dv, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *out) {
+    VKM_POOL
     (void)dv, (void)a;
     NSMutableArray *sets = [NSMutableArray new];
     for (uint32_t i = 0; i < ci->setLayoutCount; i++) {
@@ -204,11 +213,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreatePipelineLayout(VkDevice dv, const VkPip
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyPipelineLayout(VkDevice dv, VkPipelineLayout l, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(l);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateShaderModule(VkDevice dv, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
+    VKM_POOL
     (void)dv, (void)a;
     VkmShader *s = [VkmShader new];
     s.spirv = [NSData dataWithBytes:ci->pCode length:ci->codeSize];
@@ -217,6 +228,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateShaderModule(VkDevice dv, const VkShade
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyShaderModule(VkDevice dv, VkShaderModule m, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(m);
 }
@@ -228,23 +240,27 @@ VKAPI_ATTR void VKAPI_CALL vkm_DestroyShaderModule(VkDevice dv, VkShaderModule m
 @end
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreatePipelineCache(VkDevice dv, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *out) {
+    VKM_POOL
     (void)dv, (void)ci, (void)a;
     *out = VKM_NEW(VkPipelineCache, [VkmCache new]);
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyPipelineCache(VkDevice dv, VkPipelineCache c, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(c);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_GetPipelineCacheData(VkDevice dv, VkPipelineCache c, size_t *size, void *data) {
+    VKM_POOL
     (void)dv, (void)c, (void)data;
     *size = 0;
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_MergePipelineCaches(VkDevice dv, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src) {
+    VKM_POOL
     (void)dv, (void)dst, (void)n, (void)src;
     return VK_SUCCESS;
 }
@@ -758,6 +774,7 @@ static NSData *lib_key(NSString *src);
 static id<MTLLibrary> library_of(VkmDevice *d, NSString *src, NSData *key);
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateComputePipelines(VkDevice dv, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
+    VKM_POOL
     (void)cache, (void)a;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkResult r = VK_SUCCESS;
@@ -875,6 +892,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateComputePipelines(VkDevice dv, VkPipelin
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyPipeline(VkDevice dv, VkPipeline p, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(p);
 }
@@ -973,6 +991,8 @@ void vkm_pipe_count(VkmPipeline *p) {
 // Metal's memory in the footprint, malloc the C heap's (Metal's objects; Rust's memory is mimalloc's, in neither).
 _Atomic long vkm_mem_cmds, vkm_mem_allocs, vkm_mem_rings;
 extern _Atomic long vkm_mem_renewed; // (cmd.m)
+extern _Atomic long vkm_mem_ghosts, vkm_mem_ghost_b, vkm_dead_n; // (mem.m)
+void vkm_dead_images(char *o, size_t n);
 void vkm_mem_report(VkmDevice *d) {
     static double next;
     double now = vkm_now_ms();
@@ -987,10 +1007,13 @@ void vkm_mem_report(VkmDevice *d) {
         const double M = 1048576;
         vkm_log("vkmtl: memory: footprint %.0f MiB (graphics %.0f, compressed %.0f), Metal's count %.0f; malloc %.0f in use of %.0f held; "
                 "graphics pipelines %ld, %.0f MiB; compute %ld, %.0f MiB (%ld shared a state); libraries held for good %ld; "
-                "command buffers %ld, allocators %.0f MiB (%ld made anew), upload rings %.0f MiB",
+                "command buffers %ld, allocators %.0f MiB (%ld made anew), upload rings %.0f MiB; heaps freed and still held by something %ld, %.0f MiB",
                 vi.phys_footprint / M, vi.ledger_tag_graphics_footprint / M, vi.compressed / M, d.dev.currentAllocatedSize / M, ms.size_in_use / M, ms.size_allocated / M,
                 (long)pipes_n[0], pipes_b[0] / M, (long)pipes_n[1], pipes_b[1] / M, (long)cps_shared, (long)libs_n,
-                (long)vkm_mem_cmds, vkm_mem_allocs / M, (long)vkm_mem_renewed, vkm_mem_rings / M);
+                (long)vkm_mem_cmds, vkm_mem_allocs / M, (long)vkm_mem_renewed, vkm_mem_rings / M, (long)vkm_mem_ghosts, vkm_mem_ghost_b / M);
+        char dead[800];
+        vkm_dead_images(dead, sizeof dead);
+        vkm_log("vkmtl: memory: %ld images destroyed and not gone; %s", (long)vkm_dead_n, dead);
         vkm_log("vkmtl: memory: the residency set holds %.0f MiB in %lu; the GPU's limit %.0f MiB", d.residency.allocatedSize / M, (unsigned long)d.residency.allocationCount, d.dev.recommendedMaxWorkingSetSize / M); //~
         // (`VKM_MEM_LIST=1`, diagnosis: the residency set's allocations by kind, label and size.)
         if (!getenv("VKM_MEM_LIST")) return;

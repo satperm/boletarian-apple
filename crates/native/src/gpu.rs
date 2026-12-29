@@ -2264,6 +2264,13 @@ pub fn alias_place(_g: u64) -> u32 {
     0
 }
 
+/// [g, g + n) of the guest's memory is about to be read: on a Mac its packed pages are brought back by several threads
+/// meanwhile (`vkm_alias_warm_guest`).
+pub fn warm_guest(_g: u64, _n: u64) {
+    #[cfg(target_os = "macos")]
+    vkmtl::alias_warm(_g, _n);
+}
+
 /// What the title's shared memory holds (`vkmtl::alias_census`).
 pub fn alias_census() -> [[u32; 5]; 3] {
     #[cfg(target_os = "macos")]

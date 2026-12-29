@@ -722,13 +722,19 @@ static void resident_apply(VkmDevice *d) { // (under res_commit)
     uint64_t upto = res_added;
     pthread_mutex_unlock(&res_list);
     if (ops.count) {
+        double warm = 0;
+        uint32_t packed = 0, heaps = vkm_alias_warm(&warm, &packed);
         Tick t = vkm_tick();
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         for (id o in ops) {
             if ([o isKindOfClass:NSArray.class]) [d.residency removeAllocation:((NSArray *)o)[0]];
             else [d.residency addAllocation:o];
         }
         [d.residency commit];
         vkm_note_slow(t, "the residency set's commit", d.residency.allocatedSize);
+        static int say = -1;
+        if (say < 0) { const char *v = getenv("DS_PAGE_WHO"); say = v && strcmp(v, "0"); }
+        if (say && ops.count >= 32) vkm_log("vkmtl: the residency set: %lu changes, %u shared heaps made ready in %.1f ms (%u packed pages), committed in %.1f ms", (unsigned long)ops.count, heaps, warm, packed, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
     }
     atomic_store(&res_done, upto);
 }

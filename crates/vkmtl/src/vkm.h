@@ -21,6 +21,13 @@
         if (h) CFBridgingRelease((const void *)(h)); \
     } while (0)
 
+// A pool around a call. The runtime's threads are Rust's and have none of their own: what Metal hands out "autoreleased" there
+// stayed held for as long as the thread lived, 1.2 million small objects in the first 100 seconds of a play (2026-12-29).
+// `VKM_POOLS=0`: none, as before.
+void *vkm_pool_push(void);
+void vkm_pool_pop(void **p);
+#define VKM_POOL __attribute__((cleanup(vkm_pool_pop), unused)) void *pool_ = vkm_pool_push();
+
 // The log line the runtime's logger shows (`vkm_log` in lib.rs; stderr before it is set).
 void vkm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // (`VKM_BAR_STATS=1`, diagnosis: barriers by kind, logged every 250 presents: 0 compute encoders
@@ -124,6 +131,9 @@ uint64_t vkm_buffer_address(VkmBuffer *b);
     VkClearDepthStencilValue lazyDsv;
     VkImageSubresourceRange lazyRange;
     uint64_t lazyMask; // its layers still to clear (0: more than 64 layers, or a 3D image: all)
+    // Destroyed (when, ms) and its views alive: what is left of it then is held by one of them (`vkm_dead_images`).
+    double deadAt;
+    _Atomic int views;
 }
 @property(nonatomic, direct, strong) MTLTextureDescriptor *desc;
 @property(nonatomic, direct) VkFormat format;
@@ -228,6 +238,7 @@ void vkm_set_cache_dir(const char *dir, const char *tag);
 BOOL vkm_alias_on(void);
 uint64_t vkm_alias_base(void);
 id<MTLHeap> vkm_alias_block(VkmDevice *d, uint64_t g, uint64_t *tile);
+uint32_t vkm_alias_warm(double *ms, uint32_t *pages); // the heaps about to enter the set: their packed pages brought back first
 void vkm_alias_binder(VkmDevice *d, id<MTL4CommandQueue> q, id<MTLBuffer> buf);
 void vkm_alias_unmapped(uint64_t g, uint64_t n);
 uint64_t vkm_alias_cold(void);

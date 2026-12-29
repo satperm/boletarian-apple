@@ -846,6 +846,11 @@ fn blocks_levels(src: u32, key: u32) -> bool {
     src.max(1) + 3 >= key.max(1)
 }
 
+fn old_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_OLD_VIEWS").ok().as_deref() != Some("0"))
+}
+
 /// Flips between the note of a texture streamed into the GPU's memory and the end of the GPU's
 /// claims there (`release_streamed`): past the title's frames in flight at the note.
 const STREAM_RELEASE_AFTER: u64 = 8;
@@ -1701,7 +1706,11 @@ impl Reg {
             }
             self.linger_begin(None, busy, "a new image of their memory");
         }
-        self.att.retain(|(k, ..), _| k.base != base);
+        // (The replaced image's attachment views went with it, `old_views`; those of the others there are of images that
+        // stay, and forgotten here were never destroyed.)
+        if !old_views_on() {
+            self.att.retain(|(k, ..), _| k.base != base);
+        }
     }
 
     /// A new image for `key`'s memory, as large as the title has shown that
@@ -1829,7 +1838,7 @@ impl Reg {
         if !others.is_empty() {
             for o in others.iter().filter(|o| o.width == grown.width && o.height == grown.height && o.ty3d == grown.ty3d && same_class(o.format, grown.format) && o.layers <= grown.layers && o.levels <= grown.levels) {
                 if let Some(img) = self.images.remove(o) {
-                    let views = self.old_views(o);
+                    let views = self.old_views(ex, o);
                     self.retired.push(Old { img, views, at: self.now });
                     self.stats.superseded += 1;
                     // (Which images a new key retires, and the program whose view asked: a T# of other
@@ -1942,7 +1951,7 @@ impl Reg {
         let img = self.images.get_mut(key).expect("it was here");
         let (synced, last, first) = (img.synced, img.last, img.first);
         let old = std::mem::replace(&mut img.n, n);
-        let views = self.old_views(key);
+        let views = self.old_views(ex, key);
         let raw = vk::Handle::as_raw(old.image);
         self.retired.push(Old { img: Img { n: old, synced, last, first }, views, at: self.now });
         self.views_stale(ex, key.base);
@@ -1954,9 +1963,19 @@ impl Reg {
     }
 
     /// The views of image `k`, about to be replaced, taken from its records (its indices stay).
-    fn old_views(&mut self, k: &ImageKey) -> Vec<vk::ImageView> {
+    /// (Those still being made ahead waited for first: collected later they went to the image after it, or to none, and kept
+    /// the old image, and with it the 64 MiB slab it lay in, for as long as that one lived: 2.8 GiB after 100 minutes of play
+    /// on a 24 GB Mac, 2026-12-29. `DS_NATIVE_OLD_VIEWS=0`: as before.)
+    fn old_views(&mut self, ex: &mut Exec, k: &ImageKey) -> Vec<vk::ImageView> {
+        if let Some(&n) = self.pending_by_key.get(k).filter(|_| old_views_on()) {
+            ::native::exec::views_ahead::wait(n);
+            self.views_collect(ex);
+        }
         let mut views: Vec<vk::ImageView> = self.view_users.get_mut(k).map(|v| v.iter_mut().flat_map(|e| std::mem::take(&mut e.2)).collect()).unwrap_or_default();
         views.extend(self.att.iter().filter(|(a, _)| a.0 == *k).map(|(_, v)| *v));
+        if old_views_on() {
+            self.att.retain(|(a, ..), _| a != k);
+        }
         views.sort_unstable_by_key(|v| vk::Handle::as_raw(*v));
         views.dedup();
         views

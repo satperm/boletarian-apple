@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn vkm_alias_gone(a: u64, n: u64);
     fn vkm_alias_off(g: u64);
     fn vkm_alias_has(g: u64) -> bool;
+    fn vkm_alias_warm_guest(g: u64, n: u64);
     fn vkm_alias_stats(out: *mut u64);
     fn vkm_alias_place(g: u64) -> u32;
     fn vkm_alias_pieces(out: *mut u32);
@@ -77,6 +78,10 @@ pub fn alias_pieces() -> [u32; 4] {
     let mut o = [0; 4];
     unsafe { vkm_alias_pieces(o.as_mut_ptr()) };
     o
+}
+/// [g, g + n) of the game's memory is about to be read: its packed pages brought back by several threads meanwhile.
+pub fn alias_warm(g: u64, n: u64) {
+    unsafe { vkm_alias_warm_guest(g, n) }
 }
 
 /// The place (64 KiB) of the block at `g` in the shared heaps, from 1 on; 0: none.

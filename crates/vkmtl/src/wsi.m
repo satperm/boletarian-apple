@@ -159,6 +159,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_GetPhysicalDeviceSurfacePresentModesKHR(VkPhy
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateSwapchainKHR(VkDevice dv, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out) {
+    VKM_POOL
     (void)a;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmSurface *s = VKM_GET(VkmSurface, ci->surface);
@@ -205,6 +206,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateSwapchainKHR(VkDevice dv, const VkSwapc
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroySwapchainKHR(VkDevice dv, VkSwapchainKHR h, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)a;
     if (!h) return;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
@@ -215,6 +217,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_DestroySwapchainKHR(VkDevice dv, VkSwapchainKHR h
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_GetSwapchainImagesKHR(VkDevice dv, VkSwapchainKHR h, uint32_t *count, VkImage *out) {
+    VKM_POOL
     (void)dv;
     VkmSwapchain *sc = VKM_GET(VkmSwapchain, h);
     uint32_t n = (uint32_t)sc.images.count;
@@ -235,6 +238,7 @@ static BOOL resized(VkmSwapchain *sc) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_AcquireNextImageKHR(VkDevice dv, VkSwapchainKHR h, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *index) {
+    VKM_POOL
     (void)timeout;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmSwapchain *sc = VKM_GET(VkmSwapchain, h);
@@ -252,6 +256,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_AcquireNextImageKHR(VkDevice dv, VkSwapchainK
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_AcquireNextImage2KHR(VkDevice dv, const VkAcquireNextImageInfoKHR *i, uint32_t *index) {
+    VKM_POOL
     return vkm_AcquireNextImageKHR(dv, i->swapchain, i->timeout, i->semaphore, i->fence, index);
 }
 

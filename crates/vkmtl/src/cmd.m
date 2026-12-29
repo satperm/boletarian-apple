@@ -62,6 +62,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_ResetCommandPool(VkDevice dv, VkCommandPool p
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_AllocateCommandBuffers(VkDevice dv, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *out) {
+    VKM_POOL
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmCmdPool *p = VKM_GET(VkmCmdPool, ai->commandPool);
     for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
@@ -87,6 +88,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_AllocateCommandBuffers(VkDevice dv, const VkC
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_FreeCommandBuffers(VkDevice dv, VkCommandPool pool, uint32_t n, const VkCommandBuffer *cbs) {
+    VKM_POOL
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmCmdPool *p = VKM_GET(VkmCmdPool, pool);
     for (uint32_t i = 0; i < n; i++) {
@@ -101,15 +103,22 @@ VKAPI_ATTR void VKAPI_CALL vkm_FreeCommandBuffers(VkDevice dv, VkCommandPool poo
 // Whether this command buffer's allocator, `ab` bytes now, is to be made anew: it keeps what its largest recording took
 // (a level's load, a crowd) and never gives it back: 197 -> 491 MiB in 96 minutes on a 24 GB Mac (2026-12-27). So: once
 // it is well over what its first 200 recordings took, and one every 5 s at the most, as the new one's memory has to be found.
-// `VKM_ALLOC_RENEW=0`: kept, as before.
+// A level's load among those 200 made its size the usual one: 371 MiB again after 100 minutes and 135 made anew (2026-12-28).
+// So what is usual grows by a quarter at most from one made anew to the next: a load is forgotten, a level that takes more is
+// met in some steps. `VKM_ALLOC_RENEW=0`: kept, as before; `1`: without that limit.
 _Atomic long vkm_mem_renewed;
 static BOOL alloc_renew(VkmCmd *__unsafe_unretained c, long ab) {
     static int use = -1;
     static _Atomic long last;
-    if (use < 0) use = !(getenv("VKM_ALLOC_RENEW") && !strcmp(getenv("VKM_ALLOC_RENEW"), "0"));
+    if (use < 0) use = getenv("VKM_ALLOC_RENEW") ? atoi(getenv("VKM_ALLOC_RENEW")) : 2;
     if (c->allocBegun < 200) {
         c->allocBegun++;
         if (ab > c->allocUsual) c->allocUsual = ab;
+        if (c->allocBegun == 200) {
+            long most = c->allocBefore * 5 / 4 + (1 << 20);
+            if (use == 2 && c->allocBefore && c->allocUsual > most) c->allocUsual = most;
+            c->allocBefore = c->allocUsual;
+        }
         return NO;
     }
     if (!use || ab <= c->allocUsual * 3 / 2 + (2 << 20)) return NO;
@@ -1261,6 +1270,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_CmdClearDepthStencilImage(VkCommandBuffer cb, VkI
 // (precise: after the work before it), resolved on the CPU.
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateQueryPool(VkDevice dv, const VkQueryPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkQueryPool *out) {
+    VKM_POOL
     (void)a;
     VkmQueryPool *q = [VkmQueryPool new];
     q.count = ci->queryCount;
@@ -1286,6 +1296,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateQueryPool(VkDevice dv, const VkQueryPoo
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyQueryPool(VkDevice dv, VkQueryPool q, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(q);
 }
@@ -1335,6 +1346,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_CmdWriteTimestamp2(VkCommandBuffer cb, VkPipeline
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_GetQueryPoolResults(VkDevice dv, VkQueryPool q, uint32_t first, uint32_t n, size_t size, void *data, VkDeviceSize stride, VkQueryResultFlags f) {
+    VKM_POOL
     (void)dv;
     VkmQueryPool *__unsafe_unretained p = VKM_GET(VkmQueryPool, q);
     BOOL wide = f & VK_QUERY_RESULT_64_BIT, avail = f & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;

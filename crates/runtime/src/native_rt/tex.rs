@@ -96,6 +96,62 @@ fn pre_take_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PRE_TAKE").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_TEX_TOLD=0`: a streamed chunk's copy not told to the textures over it, as before 2026-12-29.
+fn told_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TEX_TOLD").ok().as_deref() != Some("0"))
+}
+
+/// The title's allocator of streamed textures ("VirtualMemoryGPU": 1 + its number; 0: not known yet, looked for at the
+/// checks' report). Its streaming alone writes there, each copy told by its hook (`pre_take`), each commit by the memory
+/// manager: 2-3 GB nothing else reads, taken out of the compressor of a 24 GB Mac again and again by our own whole reads.
+/// So such a texture is read where told, and at every `STREAMED_EVERY`th check looked at in its points (block-compressed) or
+/// read whole (the 80 stored shadow maps, 320 MiB, once read whole twice a second), as a net. The changes nobody told of, 3 in
+/// 6,666 over 37 level loads, were told 0.4-2 s later: checks that read while the title was still copying (`untold`).
+/// `DS_NATIVE_TEX_STREAMED=0`: looked at and read whole as any other, as before 2026-12-29; `audit`: so too, and what
+/// nobody told logged.
+static STREAMED_ID: AtomicU64 = AtomicU64::new(0);
+const STREAMED_EVERY: u64 = 1024;
+
+fn streamed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| told_on() && !matches!(std::env::var("DS_NATIVE_TEX_STREAMED").ok().as_deref(), Some("0") | Some("audit")))
+}
+
+fn streamed_id(base: u64) -> bool {
+    let id = STREAMED_ID.load(Ordering::Relaxed);
+    id != 0 && crate::engine::owner(base) as u64 + 1 == id
+}
+
+/// Changed parts by the title's allocator that owns the texture: [told by someone, found by looking only].
+static FOUND: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
+
+/// A streamed texture's part found changed with nobody telling, and told of later: how long after (a check that read while the
+/// title was still copying: its hook tells once the copy is whole).
+fn untold(base: u64, part: usize, told: bool) {
+    static OPEN: parking_lot::Mutex<Vec<(u64, usize, std::time::Instant)>> = parking_lot::Mutex::new(Vec::new());
+    let mut o = OPEN.lock();
+    if !told {
+        o.push((base, part, std::time::Instant::now()));
+        return;
+    }
+    if let Some(k) = o.iter().position(|e| e.0 == base && e.1 == part) {
+        let e = o.swap_remove(k);
+        crate::info!("native textures: the change nobody told of {base:#x}, part {part}, was told {:.0} ms later ({} open)", e.2.elapsed().as_secs_f64() * 1e3, o.len());
+    }
+}
+
+fn found_line() -> String {
+    let names = crate::engine::names();
+    if let Some((&id, _)) = names.iter().find(|(_, n)| n.starts_with("VirtualMemoryGPU")) {
+        STREAMED_ID.store(id as u64 + 1, Ordering::Relaxed);
+    }
+    let g = |i: usize, k: usize| FOUND[i][k].load(Ordering::Relaxed);
+    let mut v: Vec<usize> = (0..256).filter(|&i| g(i, 0) + g(i, 1) > 0).collect();
+    v.sort_by_key(|&i| std::cmp::Reverse(g(i, 0) + g(i, 1)));
+    v.iter().map(|&i| format!("{} {}+{}", names.get(&(i as u8)).map_or("?", |s| s), g(i, 0), g(i, 1))).collect::<Vec<_>>().join(", ")
+}
+
 /// The title's streaming copied a texture chunk into guest [base, base + size)
 /// (`engine::tex_chunk_hook`, on the title's thread right after the copy): the write watch's
 /// marks over it taken on a thread of their own and the textures' regions over it told, so the
@@ -103,7 +159,14 @@ fn pre_take_on() -> bool {
 /// 600,000 pages a walk there, 141-161 ms, ~0.25 us a page (runs -191259, -191526). A write after
 /// this take is marked as before, for the first fill's take or a check.
 pub fn pre_take(base: u64, size: u64) {
-    if size == 0 || !pre_take_on() || !super::own() || !super::exec::alone() {
+    if size == 0 || !super::own() || !super::exec::alone() {
+        return;
+    }
+    // (macOS has no write watch: the textures over the chunk are told here, or a check finds it only at its turn.)
+    if told_on() {
+        super::watch::host_write_end(base, size);
+    }
+    if !pre_take_on() {
         return;
     }
     static TX: OnceLock<std::sync::mpsc::Sender<(u64, u64)>> = OnceLock::new();
@@ -594,6 +657,12 @@ fn sample(a: u64, n: usize) -> u64 {
 static WHOLE_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The same by why: [block compressed, depth, other from 4 MiB on, other] x [its turn, points, told].
 static WHOLE_WHY: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// (`DS_NATIVE_TEX_MOST=1`, diagnosis: the bytes read whole of each texture, [its turn or points, told], and its parts changed.)
+static MOST: parking_lot::Mutex<Option<std::collections::HashMap<u64, ([u64; 2], u64, String)>>> = parking_lot::Mutex::new(None);
+fn most_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DS_NATIVE_TEX_MOST").is_some())
+}
 static LOOKS: AtomicU64 = AtomicU64::new(0);
 static LOOK_HITS: AtomicU64 = AtomicU64::new(0);
 static LOOK_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -610,6 +679,13 @@ fn calm_report() {
             let why = |k: usize| [0, 1, 2].map(|w| WHOLE_WHY[k * 3 + w].load(Ordering::Relaxed) >> 20);
             crate::info!("native textures: checks: {:.0} MiB a second read whole, the thread {:.1} % busy; {} looks at points, {} parts changed there, {} changes only a whole read found", (b - b0) as f64 / 1048576.0 / s, (us - us0) as f64 / 1e4 / s, LOOKS.load(Ordering::Relaxed), LOOK_HITS.load(Ordering::Relaxed), LOOK_MISSES.load(Ordering::Relaxed));
             crate::info!("native textures: read whole since the start, MiB by why (its turn, points, told): block {:?}, depth {:?}, large {:?}, other {:?}", why(0), why(1), why(2), why(3));
+            crate::info!("native textures: changed parts by allocator (told + found by looking): {}", found_line());
+            if let Some(m) = MOST.lock().take() {
+                let mut v: Vec<_> = m.into_iter().collect();
+                v.sort_by_key(|(_, (b, ..))| std::cmp::Reverse(b[0] + b[1]));
+                let t: Vec<String> = v.iter().take(12).map(|(a, (b, n, w))| format!("{a:#x} {w}: {}+{} MiB, {n} parts changed", b[0] >> 20, b[1] >> 20)).collect();
+                crate::info!("native textures: read whole most since the last line (its turn + told), of {}: {}", v.len(), t.join("; "));
+            }
             let (hw, hw_ns) = ::native::exec::host_writes::waited();
             let of = |k: usize| STATS[k].load(Ordering::Relaxed);
             crate::info!("native textures: first fills since the start: {} pieces, {} MiB, {:.0} ms of threads' time; submissions waited for them {} times, {:.0} ms", of(FILLER_JOBS), of(FILL_BYTES) >> 20, of(FILLER_US) as f64 / 1e3, hw, hw_ns as f64 / 1e6);
@@ -912,6 +988,23 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
             m
         }
     };
+    if cfg!(target_os = "macos") {
+        // (Neighbouring parts as one range.)
+        let mut r: Vec<(u64, u64)> = staged.iter().map(|&p| plan.range(p)).collect();
+        r.sort_unstable();
+        let mut k = 0;
+        while k < r.len() {
+            let (o, mut e) = (r[k].0, r[k].0 + r[k].1);
+            while k + 1 < r.len() && r[k + 1].0 <= e {
+                k += 1;
+                e = e.max(r[k].0 + r[k].1);
+            }
+            k += 1;
+            if e - o >= 256 << 10 {
+                ::native::gpu::warm_guest(base + o, e - o);
+            }
+        }
+    }
     let n = staged.len();
     let tx = (fill_async() && seen.is_none()).then(|| {
         FILL_TX.get_or_init(|| {
@@ -1278,11 +1371,13 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
     if !known {
         add(UNKNOWN, 1);
     }
-    let turn = !known && s.checks % 8 == 1;
     let block = super::images::block_format(j.key.format);
+    let streamed = streamed_on() && streamed_id(base);
+    let turn = !known && if streamed { s.checks % STREAMED_EVERY == 0 } else { s.checks % 8 == 1 };
     let depth = matches!(j.key.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D16_UNORM | vk::Format::R32_SFLOAT);
     let mode = if calm_mode() == 2 || block || (!depth && plan.range(0).1 >= CALM_PLAIN) { calm_mode() } else { 0 };
-    let every = turn && (mode != 1 || s.checks >= s.next_whole);
+    // (The 80 stored shadow maps there, 320 MiB, change where the points do not show: read whole at that check.)
+    let every = turn && !(streamed && block) && (mode != 1 || s.checks >= s.next_whole);
     let n = plan.parts();
     let written = |i: usize| -> bool {
         if whole {
@@ -1335,6 +1430,14 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
         let why = if written(i) { 2 } else if every { 0 } else { 1 };
         WHOLE_WHY[kind * 3 + why].fetch_add(plan.range(i).1, Ordering::Relaxed);
     }
+    if most_on() {
+        let mut m = MOST.lock();
+        let e = m.get_or_insert_with(std::collections::HashMap::new).entry(base).or_insert_with(|| ([0; 2], 0, format!("{}x{}x{} {:?} of {}", j.key.width, j.key.height, j.key.layers, j.key.format, crate::engine::owner(base))));
+        for (k, &i) in reads.iter().enumerate().filter(|&(k, _)| mapped[k]) {
+            e.0[written(i) as usize] += plan.range(i).1;
+            e.1 += (real(s.hashes[i]) && hs[k] != s.hashes[i]) as u64;
+        }
+    }
     // (A part that shows makes the next turn read the whole texture: only a change no part shows is missed.)
     let shown = unseen.iter().any(|&(k, same)| !same && real(s.hashes[reads[k]])) || !ranges.is_empty() || whole;
     for (k, same) in unseen {
@@ -1360,7 +1463,19 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
         if !(h == UNMAPPED && before == ZEROED) {
             s.hashes[i] = h;
         }
+        if streamed_id(base) && written(i) {
+            untold(base, i, true);
+        }
         if changed {
+            if real(before) && streamed_id(base) && !written(i) {
+                untold(base, i, false);
+            }
+            if real(before) {
+                let (told, id) = (written(i), crate::engine::owner(base + plan.range(i).0));
+                if FOUND[id as usize][!told as usize].fetch_add(1, Ordering::Relaxed) < 12 && !told {
+                    crate::info!("native textures: a change nobody told: {:#x} {}x{}x{} {:?} ({} levels), part {i} of {n}, {} of allocator {id}, check {}, {}", base, j.key.width, j.key.height, j.key.layers, j.key.format, j.key.levels, plan.range(i).1, s.checks, if every { "read whole" } else { "seen at the points" });
+                }
+            }
             if before == ZEROED {
                 add(ZEROED_IN_BYTES, plan.packed(i));
             }

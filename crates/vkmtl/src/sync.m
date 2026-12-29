@@ -8,6 +8,7 @@
 @end
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateSemaphore(VkDevice dv, const VkSemaphoreCreateInfo *ci, const VkAllocationCallbacks *a, VkSemaphore *out) {
+    VKM_POOL
     (void)a;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmSemaphore *s = [VkmSemaphore new];
@@ -23,11 +24,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateSemaphore(VkDevice dv, const VkSemaphor
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroySemaphore(VkDevice dv, VkSemaphore s, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(s);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_GetSemaphoreCounterValue(VkDevice dv, VkSemaphore s, uint64_t *v) {
+    VKM_POOL
     (void)dv;
     *v = VKM_GET(VkmSemaphore, s).ev.signaledValue;
     return VK_SUCCESS;
@@ -36,6 +39,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_GetSemaphoreCounterValue(VkDevice dv, VkSemap
 static uint64_t now_ms(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000; }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_WaitSemaphores(VkDevice dv, const VkSemaphoreWaitInfo *wi, uint64_t timeout) {
+    VKM_POOL
     (void)dv;
     BOOL any = wi->flags & VK_SEMAPHORE_WAIT_ANY_BIT;
     uint64_t end = timeout == UINT64_MAX ? UINT64_MAX : now_ms() + timeout / 1000000;
@@ -63,12 +67,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_WaitSemaphores(VkDevice dv, const VkSemaphore
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_SignalSemaphore(VkDevice dv, const VkSemaphoreSignalInfo *si) {
+    VKM_POOL
     (void)dv;
     VKM_GET(VkmSemaphore, si->semaphore).ev.signaledValue = si->value;
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateFence(VkDevice dv, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out) {
+    VKM_POOL
     (void)a;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmFence *f = [VkmFence new];
@@ -79,6 +85,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateFence(VkDevice dv, const VkFenceCreateI
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyFence(VkDevice dv, VkFence f, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(f);
 }
@@ -86,11 +93,13 @@ VKAPI_ATTR void VKAPI_CALL vkm_DestroyFence(VkDevice dv, VkFence f, const VkAllo
 static BOOL fence_done(VkmFence *f) { return f.signaled || (f.target && f.ev.signaledValue >= f.target); }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_GetFenceStatus(VkDevice dv, VkFence f) {
+    VKM_POOL
     (void)dv;
     return fence_done(VKM_GET(VkmFence, f)) ? VK_SUCCESS : VK_NOT_READY;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_ResetFences(VkDevice dv, uint32_t n, const VkFence *fs) {
+    VKM_POOL
     (void)dv;
     for (uint32_t i = 0; i < n; i++) {
         VkmFence *f = VKM_GET(VkmFence, fs[i]);
@@ -101,6 +110,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_ResetFences(VkDevice dv, uint32_t n, const Vk
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_WaitForFences(VkDevice dv, uint32_t n, const VkFence *fs, VkBool32 all, uint64_t timeout) {
+    VKM_POOL
     (void)dv;
     uint64_t end = timeout == UINT64_MAX ? UINT64_MAX : now_ms() + timeout / 1000000;
     for (;;) {
@@ -479,6 +489,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_DeviceWaitIdle(VkDevice dv) {
 
 // Sparse binding: the sparse buffer's 64 KiB tiles mapped to the memory's placement heap.
 VKAPI_ATTR VkResult VKAPI_CALL vkm_QueueBindSparse(VkQueue qh, uint32_t n, const VkBindSparseInfo *bi, VkFence fence) {
+    VKM_POOL
     vkm_end_gate();
     VkmQueue *qq = VKM_GET(VkmQueue, qh);
     id<MTL4CommandQueue> q = qq.q;

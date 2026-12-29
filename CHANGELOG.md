@@ -2,6 +2,15 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.10
+
+- Memory no longer grows by about 1 GB an hour. When the game replaced a picture, something of ours could go on holding the old one, and
+  with it a block of 64 MB, until the game was closed.
+- Fewer and shorter pauses on Macs with 24 GB. Memory the graphics chip uses now lies together, so macOS keeps about 4 GB less of it
+  locked in place; and what macOS had packed away is unpacked by several processor cores at once when you come back to a place. In
+  one long session on an M5 Pro with 24 GB, 8 frames took longer than 80 ms, against 26 in a session as long with a test build of 0.1.9.
+- The port reads far less of the game's memory to look for changed textures: about half as much on a Mac with 24 GB.
+
 ## 0.1.9
 
 - A crash after many level loads in one session is fixed; every earlier version has it. Each load used up a little of the address space the

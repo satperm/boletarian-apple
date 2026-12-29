@@ -1,14 +1,43 @@
 // Formats, memory, buffers, images, views and samplers.
 #import "vkm.h"
+#import <objc/runtime.h>
 
 @implementation VkmMemory
 @end
 @implementation VkmBuffer
 @end
+// Images destroyed and not gone, for the report: a view nobody destroyed keeps its image, that one's texture, and that
+// one the whole heap it lies in.
+_Atomic long vkm_dead_n;
+static pthread_mutex_t dead_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSHashTable<VkmImage *> *dead_tab;
 @implementation VkmImage
+- (void)dealloc {
+    if (deadAt) vkm_dead_n--;
+}
 @end
 @implementation VkmView
+- (void)dealloc {
+    if (self.image) self.image->views--;
+}
 @end
+void vkm_dead_images(char *o, size_t n) {
+    double now = vkm_now_ms();
+    uint64_t b = 0;
+    long k = 0;
+    int said = 0;
+    size_t at = 0;
+    char w[600] = "";
+    pthread_mutex_lock(&dead_lock);
+    for (VkmImage *im in dead_tab) {
+        if (now - im->deadAt < 30000) continue;
+        uint64_t s = im.tex.allocatedSize;
+        k++, b += s;
+        if (said++ < 8 && at < sizeof w - 80) at += (size_t)snprintf(w + at, sizeof w - at, "; %ux%ux%u f%d l%u, %d views, %.0f s", im.extent.width, im.extent.height, im.layers, im.format, im.levels, (int)im->views, (now - im->deadAt) / 1000);
+    }
+    pthread_mutex_unlock(&dead_lock);
+    snprintf(o, n, "images destroyed over 30 s ago and still held %ld, %.0f MiB%s", k, b / 1048576.0, w);
+}
 @implementation VkmSampler
 @end
 
@@ -147,7 +176,35 @@ static const uint64_t PAGE = 64 << 10;
 static uint64_t up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
 static BOOL host_type(uint32_t t) { return t != 0; }
 
+void *objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void *);
+static BOOL pools_on(void) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("VKM_POOLS") && !strcmp(getenv("VKM_POOLS"), "0"));
+    return on;
+}
+void *vkm_pool_push(void) { return pools_on() ? objc_autoreleasePoolPush() : NULL; }
+void vkm_pool_pop(void **p) {
+    if (*p) objc_autoreleasePoolPop(*p);
+}
+
+// A heap's mark, gone when Metal lets the heap go: the memory freed here that something still holds, for the report.
+_Atomic long vkm_mem_ghosts, vkm_mem_ghost_b;
+@interface VkmHeapMark : NSObject {
+@public
+    long size;
+    BOOL freed;
+}
+@end
+@implementation VkmHeapMark
+- (void)dealloc {
+    if (freed) vkm_mem_ghosts--, vkm_mem_ghost_b -= size;
+}
+@end
+static const char heap_mark;
+
 VKAPI_ATTR VkResult VKAPI_CALL vkm_AllocateMemory(VkDevice dv, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+    VKM_POOL
     (void)a;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     @autoreleasepool {
@@ -180,7 +237,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_AllocateMemory(VkDevice dv, const VkMemoryAll
         if (m.heap) {
             m.buf = [m.heap newBufferWithLength:size options:storage | MTLResourceHazardTrackingModeUntracked offset:0];
             t = vkm_note_slow(t, "a heap's buffer", size);
-            if (m.buf) vkm_resident_add(d, m.heap);
+            if (m.buf) {
+                VkmHeapMark *mk = [VkmHeapMark new];
+                mk->size = (long)size;
+                objc_setAssociatedObject(m.heap, &heap_mark, mk, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                vkm_resident_add(d, m.heap);
+            }
             t = vkm_note_slow(t, "the residency set's addition", size);
         }
         if (!m.buf) {
@@ -203,18 +265,22 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_GetMemoryHostPointerPropertiesEXT(VkDevice dv
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_FreeMemory(VkDevice dv, VkDeviceMemory mem, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)a;
     if (!mem) return;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmMemory *m = VKM_GET(VkmMemory, mem);
-    if (m.heap)
+    if (m.heap) {
+        VkmHeapMark *mk = objc_getAssociatedObject(m.heap, &heap_mark);
+        if (mk) mk->freed = YES, vkm_mem_ghosts++, vkm_mem_ghost_b += mk->size;
         vkm_resident_remove(d, m.heap);
-    else
+    } else
         vkm_resident_remove(d, m.buf);
     VKM_FREE(mem);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_MapMemory(VkDevice dv, VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags f, void **out) {
+    VKM_POOL
     (void)dv, (void)size, (void)f;
     VkmMemory *m = VKM_GET(VkmMemory, mem);
     if (!host_type(m.type)) return VK_ERROR_MEMORY_MAP_FAILED;
@@ -223,6 +289,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_MapMemory(VkDevice dv, VkDeviceMemory mem, Vk
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_MapMemory2(VkDevice dv, const VkMemoryMapInfo *i, void **out) {
+    VKM_POOL
     return vkm_MapMemory(dv, i->memory, i->offset, i->size, i->flags, out);
 }
 
@@ -247,6 +314,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_InvalidateMappedMemoryRanges(VkDevice dv, uin
 // Buffers.
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateBuffer(VkDevice dv, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
+    VKM_POOL
     (void)a;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmBuffer *b = [VkmBuffer new];
@@ -268,6 +336,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateBuffer(VkDevice dv, const VkBufferCreat
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyBuffer(VkDevice dv, VkBuffer buf, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)a;
     if (!buf) return;
     VkmBuffer *b = VKM_GET(VkmBuffer, buf);
@@ -282,6 +351,7 @@ static void buffer_reqs(VkmBuffer *b, VkMemoryRequirements *r) {
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_GetBufferMemoryRequirements(VkDevice dv, VkBuffer buf, VkMemoryRequirements *r) {
+    VKM_POOL
     (void)dv;
     buffer_reqs(VKM_GET(VkmBuffer, buf), r);
 }
@@ -295,12 +365,14 @@ static void dedicated_no(void *pnext) {
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_GetBufferMemoryRequirements2(VkDevice dv, const VkBufferMemoryRequirementsInfo2 *i, VkMemoryRequirements2 *r) {
+    VKM_POOL
     (void)dv;
     buffer_reqs(VKM_GET(VkmBuffer, i->buffer), &r->memoryRequirements);
     dedicated_no(r->pNext);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_GetDeviceBufferMemoryRequirements(VkDevice dv, const VkDeviceBufferMemoryRequirements *i, VkMemoryRequirements2 *r) {
+    VKM_POOL
     (void)dv;
     VkmBuffer *b = [VkmBuffer new];
     b.size = i->pCreateInfo->size;
@@ -310,6 +382,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_GetDeviceBufferMemoryRequirements(VkDevice dv, co
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_BindBufferMemory(VkDevice dv, VkBuffer buf, VkDeviceMemory mem, VkDeviceSize off) {
+    VKM_POOL
     (void)dv;
     VkmBuffer *b = VKM_GET(VkmBuffer, buf);
     b.mem = VKM_GET(VkmMemory, mem);
@@ -318,6 +391,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_BindBufferMemory(VkDevice dv, VkBuffer buf, V
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_BindBufferMemory2(VkDevice dv, uint32_t n, const VkBindBufferMemoryInfo *i) {
+    VKM_POOL
     for (uint32_t k = 0; k < n; k++) vkm_BindBufferMemory(dv, i[k].buffer, i[k].memory, i[k].memoryOffset);
     return VK_SUCCESS;
 }
@@ -338,6 +412,7 @@ uint64_t vkm_buffer_address(VkmBuffer *b) {
 }
 
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkm_GetBufferDeviceAddress(VkDevice dv, const VkBufferDeviceAddressInfo *i) {
+    VKM_POOL
     (void)dv;
     return vkm_buffer_address(VKM_GET(VkmBuffer, i->buffer));
 }
@@ -392,6 +467,7 @@ static uint64_t level_tiles(VkmImage *im, uint32_t l) {
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_GetImageSparseMemoryRequirements(VkDevice dv, VkImage img, uint32_t *count, VkSparseImageMemoryRequirements *out) {
+    VKM_POOL
     (void)dv;
     VkmImage *im = VKM_GET(VkmImage, img);
     if (!im.tile.width) {
@@ -408,6 +484,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_GetImageSparseMemoryRequirements(VkDevice dv, VkI
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateImage(VkDevice dv, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
+    VKM_POOL
     (void)dv, (void)a;
     if (vkm_format(ci->format) == MTLPixelFormatInvalid) {
         vkm_log("vkmtl: image format %d has no Metal format", ci->format);
@@ -438,11 +515,18 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateImage(VkDevice dv, const VkImageCreateI
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyImage(VkDevice dv, VkImage img, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)a;
     if (!img) return;
     VkmImage *im = VKM_GET(VkmImage, img);
     // (A texture of its own, not in a heap, was resident by itself.)
     if (im.tex && !im.tex.heap) vkm_resident_remove(VKM_GET(VkmDevice, dv), im.tex);
+    pthread_mutex_lock(&dead_lock);
+    if (!dead_tab) dead_tab = [NSHashTable weakObjectsHashTable];
+    im->deadAt = vkm_now_ms();
+    if (im->views > 0) [dead_tab addObject:im];
+    pthread_mutex_unlock(&dead_lock);
+    vkm_dead_n++;
     VKM_FREE(img);
 }
 
@@ -462,15 +546,18 @@ static void image_reqs(VkmDevice *d, VkmImage *im, VkMemoryRequirements *r) {
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_GetImageMemoryRequirements(VkDevice dv, VkImage img, VkMemoryRequirements *r) {
+    VKM_POOL
     image_reqs(VKM_GET(VkmDevice, dv), VKM_GET(VkmImage, img), r);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_GetImageMemoryRequirements2(VkDevice dv, const VkImageMemoryRequirementsInfo2 *i, VkMemoryRequirements2 *r) {
+    VKM_POOL
     image_reqs(VKM_GET(VkmDevice, dv), VKM_GET(VkmImage, i->image), &r->memoryRequirements);
     dedicated_no(r->pNext);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_GetDeviceImageMemoryRequirements(VkDevice dv, const VkDeviceImageMemoryRequirements *i, VkMemoryRequirements2 *r) {
+    VKM_POOL
     VkmImage *im = [VkmImage new];
     im.desc = image_desc(i->pCreateInfo);
     image_reqs(VKM_GET(VkmDevice, dv), im, &r->memoryRequirements);
@@ -478,6 +565,7 @@ VKAPI_ATTR void VKAPI_CALL vkm_GetDeviceImageMemoryRequirements(VkDevice dv, con
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_BindImageMemory(VkDevice dv, VkImage img, VkDeviceMemory mem, VkDeviceSize off) {
+    VKM_POOL
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkmImage *im = VKM_GET(VkmImage, img);
     VkmMemory *m = VKM_GET(VkmMemory, mem);
@@ -502,6 +590,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_BindImageMemory(VkDevice dv, VkImage img, VkD
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_BindImageMemory2(VkDevice dv, uint32_t n, const VkBindImageMemoryInfo *i) {
+    VKM_POOL
     for (uint32_t k = 0; k < n; k++) {
         VkResult r = vkm_BindImageMemory(dv, i[k].image, i[k].memory, i[k].memoryOffset);
         if (r) return r;
@@ -510,6 +599,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_BindImageMemory2(VkDevice dv, uint32_t n, con
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_GetImageSubresourceLayout(VkDevice dv, VkImage img, const VkImageSubresource *s, VkSubresourceLayout *l) {
+    VKM_POOL
     (void)dv, (void)s;
     VkmImage *im = VKM_GET(VkmImage, img);
     uint32_t bpp = vkm_format_bytes(im.format);
@@ -533,6 +623,7 @@ static MTLTextureSwizzle swz(VkComponentSwizzle s, MTLTextureSwizzle ident) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateImageView(VkDevice dv, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out) {
+    VKM_POOL
     (void)dv, (void)a;
     VkmImage *im = VKM_GET(VkmImage, ci->image);
     if (!im.tex) return VK_ERROR_INITIALIZATION_FAILED;
@@ -571,11 +662,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateImageView(VkDevice dv, const VkImageVie
     VkmView *v = [VkmView new];
     v.tex = t;
     v.image = im;
+    im->views++;
     *out = VKM_NEW(VkImageView, v);
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroyImageView(VkDevice dv, VkImageView v, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(v);
 }
@@ -607,6 +700,7 @@ MTLCompareFunction vkm_compare(VkCompareOp op) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateSampler(VkDevice dv, const VkSamplerCreateInfo *ci, const VkAllocationCallbacks *a, VkSampler *out) {
+    VKM_POOL
     (void)a;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     MTLSamplerDescriptor *s = [MTLSamplerDescriptor new];
@@ -638,6 +732,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateSampler(VkDevice dv, const VkSamplerCre
 }
 
 VKAPI_ATTR void VKAPI_CALL vkm_DestroySampler(VkDevice dv, VkSampler s, const VkAllocationCallbacks *a) {
+    VKM_POOL
     (void)dv, (void)a;
     VKM_FREE(s);
 }

@@ -570,6 +570,7 @@ static VkmPipeline *make_gfx(VkmDevice *d, const VkGraphicsPipelineCreateInfo *c
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateGraphicsPipelines(VkDevice dv, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
+    VKM_POOL
     (void)cache, (void)a;
     VkmDevice *d = VKM_GET(VkmDevice, dv);
     VkResult r = VK_SUCCESS;
