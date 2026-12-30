@@ -2016,6 +2016,14 @@ pub fn small_mac() -> bool {
     false
 }
 
+/// The form of the kept names of the programs' libraries (`vkmtl::names_form`; 0: this platform keeps none).
+pub fn names_form() -> u64 {
+    #[cfg(target_os = "macos")]
+    return vkmtl::names_form();
+    #[cfg(not(target_os = "macos"))]
+    0
+}
+
 /// The folder of vkmtl's MSL kept across runs (its `cache.m`).
 #[cfg(target_os = "macos")]
 pub fn set_vk_cache_dir(dir: &std::path::Path) {

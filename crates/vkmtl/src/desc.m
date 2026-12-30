@@ -1011,6 +1011,7 @@ void vkm_mem_report(VkmDevice *d) {
                 vi.phys_footprint / M, vi.ledger_tag_graphics_footprint / M, vi.compressed / M, d.dev.currentAllocatedSize / M, ms.size_in_use / M, ms.size_allocated / M,
                 (long)pipes_n[0], pipes_b[0] / M, (long)pipes_n[1], pipes_b[1] / M, (long)cps_shared, (long)libs_n,
                 (long)vkm_mem_cmds, vkm_mem_allocs / M, (long)vkm_mem_renewed, vkm_mem_rings / M, (long)vkm_mem_ghosts, vkm_mem_ghost_b / M);
+        extern _Atomic long vkm_rps_shared; vkm_log("vkmtl: memory: %ld graphics pipelines are a state made before (counted above all the same)", (long)vkm_rps_shared); //~
         char dead[800];
         vkm_dead_images(dead, sizeof dead);
         vkm_log("vkmtl: memory: %ld images destroyed and not gone; %s", (long)vkm_dead_n, dead);

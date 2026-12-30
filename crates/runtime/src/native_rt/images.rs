@@ -437,6 +437,53 @@ fn store_log() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_STORE_LOG").ok().as_deref() == Some("1"))
 }
 
+/// A dense fill's texels (`Reg::dense_texels`): the commonest value, and the texels of each other one.
+pub struct DenseTexels {
+    pub common: Vec<u8>,
+    pub others: Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)>,
+    /// All of the image's.
+    pub texels: usize,
+}
+
+impl DenseTexels {
+    /// One pass over `k`'s texels, whose memory starts `rel` bytes into the element `el`.
+    fn scan(lay: &crate::gpu::tiling::Layout, k: &ImageKey, rel: u64, el: &[u8], unit: usize) -> Option<DenseTexels> {
+        let stride = el.len() as u64;
+        let pow2 = stride.is_power_of_two();
+        // (The element's distinct values, and each position's; the commonest is the clear's.)
+        let mut values: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut of: Vec<usize> = Vec::new();
+        for t in el.chunks_exact(unit) {
+            let i = values.iter().position(|v| v.0 == t).unwrap_or_else(|| {
+                values.push((t.to_vec(), 0));
+                values.len() - 1
+            });
+            values[i].1 += 1;
+            of.push(i);
+        }
+        let common = (0..values.len()).max_by_key(|&i| (values[i].1, std::cmp::Reverse(i)))?;
+        let mut lists: Vec<Vec<(u32, u32, u32, u32)>> = vec![Vec::new(); values.len()];
+        let mut texels = 0usize;
+        for level in 0..k.levels.max(1) {
+            let (w, h) = ((k.width >> level).max(1), (k.height >> level).max(1));
+            for layer in 0..k.layers.max(1) {
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = lay.offset(level as usize, layer, x, y) + rel;
+                        let v = of[if pow2 { at & (stride - 1) } else { at % stride } as usize / unit];
+                        if v != common {
+                            lists[v].push((level, layer, x, y));
+                        }
+                    }
+                }
+                texels += w as usize * h as usize;
+            }
+        }
+        let others = values.iter().zip(lists).filter(|(_, l)| !l.is_empty()).map(|(v, l)| (v.0.clone(), l)).collect();
+        Some(DenseTexels { common: values[common].0.clone(), others, texels })
+    }
+}
+
 #[derive(Default)]
 pub struct Reg {
     /// Slabs `evict_slabs` gave up on, and the flip until which they are not drained again.
@@ -455,6 +502,9 @@ pub struct Reg {
     rparts: [std::time::Duration; 5],
     /// (base, program) pairs logged storing an uncompressed view over a block-compressed image.
     bc_over_seen: HashSet<(u64, u64)>,
+    /// The texels of dense fills (`dense_texels`), by the image's shape (its base 0), swizzle mode, place in the element and
+    /// the element.
+    dense_fills: HashMap<(ImageKey, u32, u64, Vec<u8>), std::sync::Arc<DenseTexels>>,
     /// The texels a strided store reaches (`strided_texels`), by image, swizzle mode, stride and
     /// the image's offset from the store's start.
     strided: HashMap<(ImageKey, u32, u32, u64, usize), std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
@@ -4485,6 +4535,37 @@ impl Reg {
         Some(v)
     }
 
+    /// A dense fill's texels: an element `el` of several texels of `unit` bytes, one after another over the whole image from
+    /// `from` on. Each texel takes the bytes its offset falls on, as `strided_texels` gives them a position at a time, in one
+    /// pass. None where that gives none. Kept by the image's shape, not its address (the title makes its screen buffers
+    /// again at other addresses).
+    pub fn dense_texels(&mut self, k: &ImageKey, from: u64, el: &[u8], unit: usize) -> Option<std::sync::Arc<DenseTexels>> {
+        let stride = el.len() as u64;
+        if k.ty3d || unit == 0 || !unit.is_power_of_two() || el.is_empty() || el.len() % unit != 0 || k.base < from {
+            return None;
+        }
+        if (k.width as u64) * (k.height as u64) * (k.layers.max(1) as u64) > 1 << 24 {
+            return None;
+        }
+        let sw = self.sw_mode_of(k)?;
+        let rel = (k.base - from) % stride;
+        // (An image off the element's texels: no texel starts at one of its positions.)
+        if rel % unit as u64 != 0 {
+            return None;
+        }
+        let key = (ImageKey { base: 0, ..*k }, sw, rel, el.to_vec());
+        if let Some(v) = self.dense_fills.get(&key) {
+            return Some(v.clone());
+        }
+        let lay = crate::gpu::tiling::layout(sw, unit.trailing_zeros(), k.width, k.height, k.levels.max(1), false)?;
+        let v = std::sync::Arc::new(DenseTexels::scan(&lay, k, rel, el, unit)?);
+        if self.dense_fills.len() > 16 {
+            self.dense_fills.clear();
+        }
+        self.dense_fills.insert(key, v.clone());
+        Some(v)
+    }
+
     /// The bytes of guest memory `k` spans, from a T# of it among the views bound so far
     /// (`gpu::images::guest_size`, as main works out its own images' spans): the executor's fills
     /// find an image's extent so when main's cache keeps no record of it. Main forgets the GPU's own
@@ -6221,6 +6302,37 @@ fn past_alloc_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dense fill's texels in one pass, against each texel's own bytes, over the shapes the title resets.
+    #[test]
+    fn a_dense_fill_gives_each_texel_the_bytes_under_it() {
+        let el = [0, 0, 0, 0, 0, 0, 0, 0x3cu8, 0, 0, 0, 0, 0, 0, 0x11, 0x3c];
+        for (sw, unit, w, h, levels, rel) in [(27u32, 1usize, 2048u32, 1088u32, 1u32, 0u64), (27, 2, 1024, 544, 1, 6), (9, 1, 300, 170, 3, 5), (24, 2, 64, 64, 1, 2)] {
+            let k = ImageKey { base: 0, format: vk::Format::R8_UINT, width: w, height: h, layers: 1, levels, ty3d: false, cube: false };
+            let lay = crate::gpu::tiling::layout(sw, unit.trailing_zeros(), w, h, levels, false).unwrap();
+            let t = std::time::Instant::now();
+            let d = DenseTexels::scan(&lay, &k, rel, &el, unit).unwrap();
+            println!("{w}x{h}: {:?}", t.elapsed());
+            assert_eq!(d.common, vec![0; unit]);
+            let mut got: HashMap<(u32, u32, u32, u32), &[u8]> = HashMap::default();
+            for (v, l) in &d.others {
+                for t in l {
+                    assert!(got.insert(*t, v).is_none());
+                }
+            }
+            let mut n = 0;
+            for level in 0..levels {
+                for y in 0..(h >> level).max(1) {
+                    for x in 0..(w >> level).max(1) {
+                        let at = ((lay.offset(level as usize, 0, x, y) + rel) % 16) as usize;
+                        assert_eq!(*got.get(&(level, 0, x, y)).unwrap_or(&&d.common[..]), &el[at..at + unit], "{sw} {unit} {x} {y}");
+                        n += 1;
+                    }
+                }
+            }
+            assert_eq!(n, d.texels);
+        }
+    }
 
     fn t(width: u32, height: u32, ty: u32, depth: u32, max_mip: u32) -> Tsharp {
         let mut t = Tsharp::decode(&[0; 8]);

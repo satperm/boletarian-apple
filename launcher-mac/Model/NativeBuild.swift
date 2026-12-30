@@ -112,6 +112,16 @@ enum Shaders {
         return a.count == keys.count && a == b
     }
 
+    /// Whether all that is missing are the names of the shaders' libraries, which an update of the game starts anew
+    /// (`pairs = <number>.<the names' form>`): the same preparation for the same Mac, so nothing is to be compiled and the stores
+    /// need no packing (36 s for 112 on an M3 Max).
+    static func onlyNames(prepared: String, fingerprint: String) -> Bool {
+        let a = fields(prepared), b = fields(fingerprint)
+        func number(_ d: [String: String]) -> Substring { (d["pairs"] ?? "").prefix { $0 != "." } }
+        return a.count == keys.count && b.count == keys.count && a["pairs"] != b["pairs"] && number(a) == number(b)
+            && keys.allSatisfy { $0 == "pairs" || a[$0] == b[$0] }
+    }
+
     /// The preparation's progress file: "<done> <of>" twice.
     static func fraction(_ text: String) -> Double? {
         let p = text.split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap { Double($0) }

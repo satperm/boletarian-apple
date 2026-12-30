@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn vkm_set_fatal(f: Option<extern "C" fn(*const std::ffi::c_char)>);
     fn vkm_refused_ms() -> f64;
     fn vkm_small_mac() -> bool;
+    fn ds_msl_build() -> u64;
     fn vkm_refused_count() -> u64;
     fn vkm_save_caches();
     fn vkm_end(ms: u32);
@@ -132,6 +133,13 @@ pub fn set_fatal(f: fn(&str)) {
 /// A Mac with less than 32 GB (`alias.m`).
 pub fn small_mac() -> bool {
     unsafe { vkm_small_mac() }
+}
+
+/// What the kept names of the programs' libraries go with (`cache.m`, `names-<this>-<env>.map`): a build that writes the
+/// programs' texts by other sources starts them anew.
+pub fn names_form() -> u64 {
+    let src: u64 = env!("VKM_TEXT_SRC").parse().unwrap_or(0);
+    unsafe { ds_msl_build() }.wrapping_mul(3) ^ src
 }
 
 /// The submissions the GPU had no memory for so far, and the ms since the last (None: none yet).

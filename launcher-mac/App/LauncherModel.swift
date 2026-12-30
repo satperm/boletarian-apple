@@ -17,6 +17,9 @@ final class LauncherModel: ObservableObject {
     @Published private(set) var native = Native.unknown
     /// nil: not known yet.
     @Published private(set) var shadersReady: Bool?
+    /// Only the names of the shaders' libraries are missing, after an update (`Shaders.onlyNames`).
+    private var onlyNames = false
+
     /// The code or the shaders are being made.
     @Published private(set) var step: Step?
     /// The game (or the benchmark) runs.
@@ -106,8 +109,9 @@ final class LauncherModel: ObservableObject {
                 then?()
             }
             let marker = (try? String(contentsOf: layout.shaders.appendingPathComponent("prepared.txt"), encoding: .utf8)) ?? ""
-            let s = !marker.isEmpty && Shaders.ready(prepared: marker, fingerprint: GameRunner.fingerprint(layout: layout, environment: base))
-            DispatchQueue.main.async { self.shadersReady = s }
+            let now = marker.isEmpty ? "" : GameRunner.fingerprint(layout: layout, environment: base)
+            let (s, names) = (Shaders.ready(prepared: marker, fingerprint: now), Shaders.onlyNames(prepared: marker, fingerprint: now))
+            DispatchQueue.main.async { self.shadersReady = s; self.onlyNames = names }
         }
     }
 
@@ -257,7 +261,9 @@ final class LauncherModel: ObservableObject {
         for f in [progress, prepareStop] { try? FileManager.default.removeItem(at: f) }
         Shaders.keepUnfinished(layout.shaders)
         var e = baseEnvironment(home: layout.data, game: game)
-        e["VKM_ARCHIVE_COMPACT"] = "1"
+        // (After an update that only forgot the libraries' names the stores stay as they are.)
+        if !onlyNames { e["VKM_ARCHIVE_COMPACT"] = "1" }
+        onlyNames = false
         e["DS_COMPACT_PASS"] = String(Int(Date().timeIntervalSince1970))
         // (Not fewer for the memory: the preparation takes its jobs by the memory free itself. By 2 GB a worker an 18-core
         // Mac with 24 GB worked with 12 and had 22 GB free, 2026-12-26.)

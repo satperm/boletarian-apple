@@ -71,6 +71,8 @@ static LIVE: [Shard; SHARDS] = [const { Shard(std::sync::atomic::AtomicI64::new(
 /// Live bytes by the 64 MiB of address space a block starts in (the first 64 GiB; the rest in the
 /// last), to match the heap's blocks to the working set's regions.
 const GRANULES: usize = 1025;
+/// Where the heap's segments begin (macOS: 8 TiB).
+const HEAP_AT: usize = if cfg!(target_os = "macos") { 0x800_0000_0000 } else { 0 };
 static BY_GRANULE: [std::sync::atomic::AtomicI64; GRANULES] = [const { std::sync::atomic::AtomicI64::new(0) }; GRANULES];
 
 /// Counts `delta` bytes of any allocation at `p` (the tracker on).
@@ -79,7 +81,7 @@ pub fn count(p: *const u8, delta: i64) {
     if MIN.load(Ordering::Relaxed) != 0 {
         let x = 0u8;
         LIVE[(std::ptr::addr_of!(x) as usize >> 20) % SHARDS].0.fetch_add(delta, Ordering::Relaxed);
-        BY_GRANULE[((p as usize) >> 26).min(GRANULES - 1)].fetch_add(delta, Ordering::Relaxed);
+        BY_GRANULE[((p as usize).wrapping_sub(HEAP_AT) >> 26).min(GRANULES - 1)].fetch_add(delta, Ordering::Relaxed);
     }
 }
 
@@ -255,7 +257,7 @@ pub fn report() {
     let mut g: Vec<(usize, i64)> = BY_GRANULE.iter().enumerate().map(|(i, x)| (i, x.load(Ordering::Relaxed))).filter(|x| x.1 > (1 << 20)).collect();
     g.sort_by_key(|x| std::cmp::Reverse(x.1));
     out.push_str(&format!("
-    live by the 64 MiB they start in: {}", g.iter().take(24).map(|(i, b)| if *i == GRANULES - 1 { format!("64 GiB and up {} MiB", b >> 20) } else { format!("{:#x} {} MiB", (*i as u64) << 26, b >> 20) }).collect::<Vec<_>>().join(", ")));
+    live by the 64 MiB they start in: {}", g.iter().take(40).map(|(i, b)| if *i == GRANULES - 1 { format!("64 GiB and up {} MiB", b >> 20) } else { format!("{:#x} {} MiB", ((*i as u64) << 26) + HEAP_AT as u64, b >> 20) }).collect::<Vec<_>>().join(", ")));
     out.push_str(&mi_lines());
     crate::info!("{out}");
 }

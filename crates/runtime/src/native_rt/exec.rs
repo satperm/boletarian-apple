@@ -4328,6 +4328,15 @@ const FILL_COPY_TEXELS: usize = 4096;
 /// A fill's texels written by copy regions at most (an image the texel scatter cannot write).
 const FILL_COPY_MAX: usize = 1 << 18;
 
+/// `DS_NATIVE_FILL_SCAN=0`: the texels of a dense element's fill found by one pass over the image for each texel of the
+/// element, as before 2026-12-30. On (the default): one pass for all of them (`Images::dense_texels`). A 16-byte element over
+/// an R8 image of 2048x1088 took 16 passes, 80 ms, and the title resets two or three such images at once where it makes its
+/// screen buffers again (loads, some menus): the picture stood for 80-234 ms, seven times in 106 minutes on an M5 Pro.
+fn fill_scan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_SCAN").ok().as_deref() != Some("0"))
+}
+
 pub(crate) fn fill_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_WIDE").ok().as_deref() != Some("0"))
@@ -9353,6 +9362,16 @@ impl Tick {
     #[inline]
     pub(super) fn elapsed(self) -> Duration {
         Tick::now() - self
+    }
+
+    /// The counter's ticks since `earlier`, to be compared with `raw_of` where a conversion a reading is too dear.
+    #[inline]
+    pub(super) fn raw_since(self, earlier: Tick) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+
+    pub(super) fn raw_of(d: Duration) -> u64 {
+        (d.as_secs_f64() * crate::hle::kernel::time::tsc_hz().max(1) as f64) as u64
     }
 }
 
@@ -25292,9 +25311,11 @@ impl Lister {
                 let wide = fill_wide() && unit > 0 && el.len() % unit == 0 && (c.stride as usize) >= el.len();
                 let dense = wide && c.stride as usize == el.len();
                 let subs: Vec<usize> = if wide { (0..el.len()).step_by(unit).collect() } else if el.len() == unit { vec![0] } else { Vec::new() };
+                // (A dense element's texels in one pass over the image: `Images::dense_texels`.)
+                let scan = if dense && fill_scan() { self.img.dense_texels(&k, base, el, unit) } else { None };
                 let mut lists: Vec<(Vec<u8>, Vec<(u32, u32, u32, u32)>)> = Vec::new();
                 let mut whole = !subs.is_empty();
-                for &sub in &subs {
+                for &sub in subs.iter().filter(|_| scan.is_none()) {
                     match self.img.strided_texels(&k, base, c.stride, c.size as usize, unit, sub) {
                         Some(list) => {
                             let v = el[sub..sub + unit].to_vec();
@@ -25309,7 +25330,7 @@ impl Lister {
                         }
                     }
                 }
-                let n: usize = lists.iter().map(|x| x.1.len()).sum();
+                let n: usize = scan.as_ref().map_or_else(|| lists.iter().map(|x| x.1.len()).sum(), |s| s.texels);
                 if !whole || n == 0 {
                     self.stats.fill_uneven += 1;
                     let why = if subs.is_empty() { "its element is not whole texels".to_string() } else if !whole { format!("its texels' places not known: {}", self.img.strided_why(&k, c.stride, c.size as usize, unit)) } else { "no texel at its places".to_string() };
@@ -25331,9 +25352,15 @@ impl Lister {
                     continue;
                 }
                 // (Dense: the image cleared to its commonest value at once, the others written.)
-                if dense && lists.len() > 1 {
-                    lists.sort_by_key(|x| std::cmp::Reverse(x.1.len()));
-                    let common = lists.remove(0).0;
+                let common = match &scan {
+                    Some(s) => Some(s.common.clone()),
+                    None if dense && lists.len() > 1 => {
+                        lists.sort_by_key(|x| std::cmp::Reverse(x.1.len()));
+                        Some(lists.remove(0).0)
+                    }
+                    None => None,
+                };
+                if let Some(common) = common {
                     match texel_clear(k.format, &common) {
                         Some(TexelClear::Color(v)) => self.ex.clear_image(img_n, None, Some(v), 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
                         Some(TexelClear::Depth(d)) => self.ex.clear_image(img_n, Some((d, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
@@ -25343,7 +25370,7 @@ impl Lister {
                 // (A long list by the texel scatter, one dispatch: a copy region a texel is too slow
                 // past ~256 K texels, and such fills were left out until 2026-12-15.)
                 let mut scattered = 0usize;
-                for (v, list) in &lists {
+                for (v, list) in scan.as_ref().map_or(&lists, |s| &s.others) {
                     if list.len() > FILL_COPY_TEXELS && self.ex.scatter_texels(img_n, &list[..], v)? {
                         scattered += list.len();
                         continue;

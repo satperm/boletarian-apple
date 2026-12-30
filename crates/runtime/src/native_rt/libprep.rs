@@ -52,8 +52,8 @@ type Form = (u64, bool, [u32; 3], u32);
 fn switches() -> String {
     // (And those no program's translation or pipeline looks at: where the game and its native code are, the window, the
     // controller, the pass that packs the stores. A game folder moved, or a launcher's setting, asked for a preparation.)
-    const OWN: [&str; 17] = [
-        "DS_HOSTED", "DS_DIAGNOSTICS_SET", "DS_IME_TEXT", "DS_RUN_IGNORE_PIDS", "DS_GAME", "DS_LIFTED", "DS_GAME_ARGS", "DS_COMPACT_PASS", "DS_FULLSCREEN", "DS_DISPLAY_MODE",
+    const OWN: [&str; 18] = [
+        "DS_HOSTED", "DS_DIAGNOSTICS_SET", "DS_IME_TEXT", "DS_RUN_IGNORE_PIDS", "DS_GAME", "DS_LIFTED", "DS_GAME_ARGS", "DS_COMPACT_PASS", "DS_PREPARE_NAMES", "DS_FULLSCREEN", "DS_DISPLAY_MODE",
         "DS_FRAMEGEN", "DS_FRAME_CAP", "DS_RUMBLE", "DS_HAPTICS", "DS_INPUT", "DS_PLAYER_BENCH", "DS_HDR",
     ];
     let mut v: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("DS_") && !k.starts_with("DS_NATIVE_PREPARE") && k != "DS_NATIVE_CACHE_DIR" && !OWN.contains(&k.as_str())).map(|(k, v)| format!("{k}={v}")).collect();
@@ -280,7 +280,7 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     }
     store.flush();
     let (hits, misses, unkept, hit_ms, miss_ms, moved) = ::native::exec::trcache::stats();
-    crate::info!("native prepare: translations: {hits} read ({hit_ms:.0} ms), {misses} made ({miss_ms:.0} ms), {unkept} not kept, {moved} files of the first form moved into the packs");
+    crate::info!("native prepare: translations: {hits} read ({hit_ms:.0} ms), {misses} made ({miss_ms:.0} ms), {unkept} not kept, {moved} files of the first form moved into the packs; {} asking for a surface's side not given its bits", ::native::exec::trcache::FRONT_NOT.load(Ordering::Relaxed));
     crate::info!("native prepare: {}", store.status());
     crate::info!("native prepare: {}", super::shadow::make_stats_line());
     for n in store.take_notes() {
@@ -364,7 +364,22 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
 /// 4: the graphics ones too (`keep_known_gfx`).
 /// 5: the variants met on the M5 Pro in three hours of play (1-1 to 5-1, 2026-12-27).
 /// 6: those of a tour of the 97 points of interest of all 16 levels (2026-12-28).
-const PAIRS: u32 = 6;
+/// 7: the pixel programs that ask which side of a surface they draw (`trcache::front_bits`, 2026-12-30): 685 of 8,973.
+/// 8: the variants an M5 Pro had met by 2026-12-30, 1,612 compute and 465 graphics, and 39 of a tour of all levels.
+const PAIRS: u32 = 8;
+
+/// `PAIRS`, and with it the build's form of the libraries' names (`names_form`). An update whose layer writes the programs'
+/// texts by other sources knows none of the names, and every program met for the first time then had its text made once more
+/// only to find the library that was there: 5-200 ms in the middle of play, for all 41,000 programs (an M5 Pro after the
+/// update to 0.1.10, `names-….map: 0 kept`, 2026-12-29: a stop of 285 ms). So such an update asks for the preparation, which
+/// meets every program again and compiles nothing. `DS_PREPARE_NAMES=0`: the number alone, as before.
+fn pairs_form() -> String {
+    match ::native::gpu::names_form() {
+        0 => PAIRS.to_string(),
+        _ if std::env::var("DS_PREPARE_NAMES").ok().as_deref() == Some("0") => PAIRS.to_string(),
+        n => format!("{PAIRS}.{n:016x}"),
+    }
+}
 
 /// The launcher's check for the native renderer (`--translation-fingerprint`): the device, its
 /// driver, the preparation's key and its pipelines' form, as `prepared.txt` names them.
@@ -372,7 +387,7 @@ pub fn check_lines() -> Result<[String; 4], String> {
     ::native::store::set_device_for_store();
     let g = ::native::gpu::Gpu::new()?;
     let key = prepared_key(base_key(&g, super::exec::exact_for_preparation()));
-    Ok([format!("device = {}", g.name), format!("driver = {}", driver_number(&g.driver_id)), format!("translation = {key}"), format!("pairs = {PAIRS}")])
+    Ok([format!("device = {}", g.name), format!("driver = {}", driver_number(&g.driver_id)), format!("translation = {key}"), format!("pairs = {}", pairs_form())])
 }
 
 /// `prepared.txt` in the shaders folder, as the compute step writes it (`compbench::write_marker`):
@@ -384,10 +399,11 @@ fn write_marker(dev: &(String, String), key: &str, bundles: usize, bad: usize, s
     };
     let m = dir.join("prepared.txt");
     let t = format!(
-        "# The game's shaders prepared ahead for the native renderer (dsport --native-prepare); written when they were done\ndate = {}\nprograms = {bundles} files\nfailed = {bad}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ntranslation = {key}\npairs = {PAIRS}\n",
+        "# The game's shaders prepared ahead for the native renderer (dsport --native-prepare); written when they were done\ndate = {}\nprograms = {bundles} files\nfailed = {bad}\nseconds = {seconds:.0}\ndevice = {}\ndriver = {}\ntranslation = {key}\npairs = {}\n",
         crate::utc_stamp(),
         dev.0,
-        dev.1
+        dev.1,
+        pairs_form()
     );
     let tmp = m.with_extension("txt.new");
     let whole = std::fs::File::create(&tmp).and_then(|mut f| {

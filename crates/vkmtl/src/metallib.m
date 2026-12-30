@@ -606,11 +606,31 @@ id<MTLComputePipelineState> vkm_make_compute(VkmDevice *d, MTL4ComputePipelineDe
     return p;
 }
 
+_Atomic long vkm_rps_shared; //~
 id<MTLRenderPipelineState> vkm_make_render(VkmDevice *d, MTL4PipelineDescriptor *pd, NSError **e) {
+    // (Variants of the runtime's that come to the same pipeline share its state: `VKM_RPS_SHARE=0`, each its own.) //~
+    static NSMutableDictionary<NSData *, id> *have; //~
+    static os_unfair_lock hl = OS_UNFAIR_LOCK_INIT; //~
+    static int share = -1; //~
+    if (share < 0) share = !(getenv("VKM_RPS_SHARE") && !strcmp(getenv("VKM_RPS_SHARE"), "0")) && !getenv("VKM_LABEL"); //~
+    uint64_t sk[2]; //~
+    NSData *hk = share && !pd.label.length && pipe_key(pd, sk) ? key_data(sk) : nil; //~
+    if (hk) { //~
+        os_unfair_lock_lock(&hl); //~
+        id<MTLRenderPipelineState> was = have[hk]; //~
+        os_unfair_lock_unlock(&hl); //~
+        if (was) { vkm_rps_shared++; return was; } //~
+    } //~
     __block NSError *x = nil;
     id p = make(d, pd, ^id(id<MTL4Archive> a) { return [a newRenderPipelineStateWithDescriptor:pd error:nil]; },
                 ^id(id<MTL4Compiler> c, MTL4CompilerTaskOptions *o) { return [c newRenderPipelineStateWithDescriptor:pd compilerTaskOptions:o error:&x]; });
     if (!p && e) *e = x;
+    if (p && hk) { //~
+        os_unfair_lock_lock(&hl); //~
+        if (!have) have = [NSMutableDictionary new]; //~
+        have[hk] = p; //~
+        os_unfair_lock_unlock(&hl); //~
+    } //~
     return p;
 }
 

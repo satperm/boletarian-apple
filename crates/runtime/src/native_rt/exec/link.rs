@@ -51,7 +51,8 @@ pub(super) enum Item {
     Draw(Box<DrawOp>, [Vec<u32>; 2]),
     Dispatch(Box<Disp>, Vec<u32>),
     /// Work recorded in its place whose result the order side does not wait for.
-    Do(Box<dyn FnOnce(&mut Lister) + Send>),
+    /// (With the line that asked for it, `long_item`.)
+    Do(Box<dyn FnOnce(&mut Lister) + Send>, &'static std::panic::Location<'static>),
 }
 
 // SAFETY: an item is handed whole from the order side to the lister, which alone uses it after:
@@ -157,8 +158,9 @@ impl Link {
     }
 
     /// Work in its place whose result the order side does not wait for.
+    #[track_caller]
     pub(super) fn go(&mut self, f: impl FnOnce(&mut Lister) + Send + 'static) {
-        self.send(Item::Do(Box::new(f)));
+        self.send(Item::Do(Box::new(f), std::panic::Location::caller()));
     }
 
     /// The batch handed to the lister.
@@ -232,6 +234,45 @@ impl Link {
     }
 }
 
+/// What an item is, for the log (`long_item`).
+#[derive(Clone, Copy)]
+enum What {
+    Ctx,
+    Draw(u64, u64),
+    Dispatch(u64),
+    Do(&'static std::panic::Location<'static>),
+    Batch,
+}
+
+fn what_of(it: &Item) -> What {
+    match it {
+        Item::Ctx(_) => What::Ctx,
+        Item::Draw(d, _) => What::Draw(d.vs.0.hash, d.ps.as_ref().map_or(0, |p| p.0.hash)),
+        Item::Dispatch(d, _) => What::Dispatch(d.prog.hash),
+        Item::Do(_, at) => What::Do(at),
+    }
+}
+
+/// An item of the lister's this long is named in the log, the first 200 of a session: the order side waits for the lister at
+/// each flip, so the picture stands meanwhile, and the log said only `flips took 173 ms` (2026-12-29: a fill's texels).
+const LONG_ITEM: Duration = Duration::from_millis(20);
+
+#[cold]
+fn long_item(d: Duration, what: What) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 200 {
+        return;
+    }
+    let w = match what {
+        What::Ctx => "a queue's turn".to_string(),
+        What::Draw(v, p) => format!("a draw of {v:016x} and {p:016x}"),
+        What::Dispatch(p) => format!("a dispatch of {p:016x}"),
+        What::Do(at) => format!("the work asked for at exec.rs:{}", at.line()),
+        What::Batch => "a batch's end".to_string(),
+    };
+    crate::info!("native exec: a long item of the lister's: {w} took {:.1} ms", d.as_secs_f64() * 1e3);
+}
+
 fn run_item(l: &mut Lister, it: Item) {
     match it {
         Item::Ctx(c) => l.begin(c),
@@ -247,7 +288,7 @@ fn run_item(l: &mut Lister, it: Item) {
             let r = l.dispatch(super::op_take_disp(d), &unl);
             l.ok(r);
         }
-        Item::Do(f) => f(l),
+        Item::Do(f, _) => f(l),
     }
 }
 
@@ -256,6 +297,7 @@ fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<I
     crate::thread::pin_native();
     // SAFETY: no batch was handed yet.
     unsafe { (*l).own_thread = true };
+    let long = super::Tick::raw_of(LONG_ITEM);
     let mut next: Option<Vec<Item>> = None;
     loop {
         let tw = Instant::now();
@@ -266,10 +308,23 @@ fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<I
         {
             // SAFETY: the order side does not use the lister while a batch is handed and not run.
             let l = unsafe { &mut *l };
+            // (One reading of the clock an item, its end being the next one's start, and compared raw: there are thousands
+            // of items a frame, and the picture waits for this thread.)
+            let mut t = super::Tick::now();
             for it in b.drain(..) {
+                let what = what_of(&it);
                 run_item(l, it);
+                let e = super::Tick::now();
+                if e.raw_since(t) >= long {
+                    long_item(e - t, what);
+                }
+                t = e;
             }
             l.after_batch();
+            let e = super::Tick::now();
+            if e.raw_since(t) >= long {
+                long_item(e - t, What::Batch);
+            }
             // (A submission's end held, `Lister::late_due`: the next batch waited for here, before
             // this one is told done, while the lister is this thread's alone.)
             while l.late.is_some() {

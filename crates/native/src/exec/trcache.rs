@@ -200,13 +200,74 @@ fn without_early_tests(m: &[u32]) -> Vec<u32> {
     v
 }
 
+/// `DS_FRONT_BITS=0`: pixel programs are given their surface's side as 1.0 and -1.0, as until 2026-12-30. On (the default):
+/// as every bit set for the front and 0 for the back, the form all of the game's 8,973 pixel programs ask for
+/// (SPI_BARYC_CNTL's FRONT_FACE_ALL_BITS). The 685 that read it compare it with 0 as a whole number: with 1.0 and -1.0 none
+/// ever saw a back, so cloth, hair, leaves and branches were lit from behind by the front's normal. (Found by Regaliant,
+/// 2026-12-23. Here on the module, not in the translator: its source hash names every program's store, see `late_module`.)
+fn front_bits(spec: &rdna::translate::Spec) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    spec.stage == rdna::translate::Stage::Fragment && spec.ps_input_addr >> 12 & 1 != 0 && *ON.get_or_init(|| std::env::var("DS_FRONT_BITS").ok().as_deref() != Some("0"))
+}
+
+/// The module with its surface's side in that form: `OpBitcast` of the `OpSelect` between two floats by `FrontFacing` made an
+/// `OpSelect` between two words. None where the module has not that shape.
+fn with_front_bits(m: &[u32]) -> Option<Vec<u32>> {
+    let ops = || {
+        let mut i = 5;
+        std::iter::from_fn(move || {
+            let n = (*m.get(i)? >> 16) as usize;
+            let w = m.get(i..i + n).filter(|w| !w.is_empty())?;
+            i += n;
+            Some((m[i - n] & 0xFFFF, w))
+        })
+    };
+    // (Opcodes: 71 decorate, with 11 built-in, 17 front facing; 61 load; 169 select; 124 bitcast; 43 constant; 54 function.)
+    let var = ops().find(|(o, w)| *o == 71 && w.len() == 4 && w[2] == 11 && w[3] == 17)?.1[1];
+    let side = ops().find(|(o, w)| *o == 61 && w[3] == var)?.1[2];
+    let pick = ops().find(|(o, w)| *o == 169 && w[3] == side)?.1[2];
+    let cast = ops().find(|(o, w)| *o == 124 && w[3] == pick)?.1;
+    let (word, front, back) = (cast[1], m[3], m[3] + 1);
+    let mut v = Vec::with_capacity(m.len() + 16);
+    v.extend_from_slice(&m[..5]);
+    v[3] += 2;
+    let mut said = false;
+    for (o, w) in ops() {
+        if o == 54 && !said {
+            v.extend_from_slice(&[4 << 16 | 43, word, front, u32::MAX, 4 << 16 | 43, word, back, 0]);
+            said = true;
+        }
+        if o == 124 && w[3] == pick {
+            v.extend_from_slice(&[6 << 16 | 169, w[1], w[2], side, front, back]);
+        } else {
+            v.extend_from_slice(w);
+        }
+    }
+    said.then_some(v)
+}
+
+/// The translator's module of `spec`, with what is done to it here.
+fn made(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Output, String> {
+    let mut out = if late_measuring(spec) { late_module(insts, plan, spec)? } else { rdna::translate::native::translate_native(insts, plan, spec)?.0 };
+    if front_bits(spec) {
+        match with_front_bits(&out.spirv) {
+            Some(v) => out.spirv = v,
+            None => drop(FRONT_NOT.fetch_add(1, Ordering::Relaxed)),
+        }
+    }
+    Ok(out)
+}
+
+/// Pixel programs that ask for their surface's side and whose module was not of the shape `with_front_bits` knows.
+pub static FRONT_NOT: AtomicU64 = AtomicU64::new(0);
+
 /// `translate_native` through the cache: program `hash` with `spec`, as translated.
 fn translate_kept(hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Output, String> {
     let t = std::time::Instant::now();
     let Some(dir) = DIR.get() else {
-        return if late_measuring(spec) { late_module(insts, plan, spec) } else { rdna::translate::native::translate_native(insts, plan, spec).map(|x| x.0) };
+        return made(insts, plan, spec);
     };
-    let key = fnv(format!("{hash:016x} {spec:?} {}", rdna::translate::loop_limit()).as_bytes());
+    let key = fnv(format!("{hash:016x} {spec:?} {}{}", rdna::translate::loop_limit(), if front_bits(spec) { " front bits" } else { "" }).as_bytes());
     let store = STORE.get();
     if let Some(out) = store.and_then(|s| s.get('t', key)).and_then(|v| unpack(&v)) {
         HITS.fetch_add(1, Ordering::Relaxed);
@@ -227,7 +288,7 @@ fn translate_kept(hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, 
             return Ok(out);
         }
     }
-    let out = if late_measuring(spec) { late_module(insts, plan, spec)? } else { rdna::translate::native::translate_native(insts, plan, spec)?.0 };
+    let out = made(insts, plan, spec)?;
     match encode(&out) {
         Some(b) => {
             if let Some(s) = store {

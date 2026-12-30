@@ -2,6 +2,17 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.11
+
+- After the update to 0.1.10 the first look at almost every place could stand still for a moment, up to 285 ms. The update had made the
+  game forget where its prepared shaders lie, so each one was looked for anew during play. If you updated to 0.1.10 from an older version,
+  this one mends it, and later updates check for it themselves.
+- The backs of banners, cloth, hair and leaves are lit as backs. The banners at the gate of 1-1 looked nearly white; they are deep blue now.
+- Two kinds of long frames are gone: one of about 170 ms, when the game reset one of its screen-sized pictures, and those of the first point.
+- One in seven of the game's drawing states is no longer made twice.
+- 2,100 more shader variants, met in long play on an M5 Pro, are prepared before the game instead of during it.
+- The shaders are prepared once more after this update: about two minutes on an M3 Max.
+
 ## 0.1.10
 
 - Memory no longer grows by about 1 GB an hour. When the game replaced a picture, something of ours could go on holding the old one, and
