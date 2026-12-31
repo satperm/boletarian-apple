@@ -37,6 +37,12 @@ fn mode() -> u8 {
     *M.get_or_init(|| std::env::var("DS_NATIVE_INST_CULL").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
 }
 
+/// `DS_NATIVE_INST_CULL_VIEW=0`: the view's constants read as the draw is recorded, as before 2026-12-31.
+fn view_by_gpu() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_INST_CULL_VIEW").ok().as_deref() != Some("0"))
+}
+
 /// Which of a program's draws are looked at: those after the depth pass, or the depth pass's own.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Pass {
@@ -190,6 +196,11 @@ pub(super) fn arm(ex: &mut Exec, pass: Pass, prog: &Prog, w: &Writer, vrec: &mut
         return whole(3, || format!("its positions: format {}, {} of {} bytes, swizzle {:#x}", pos.format, pos.records, pos.stride, pos.swizzle));
     };
     let device = |a: u64| ex.mirror.address + (a - ex.mirror.base);
+    // (The view's constants, read by the kernels themselves: the title's own compute copies each view's to the
+    // same place in turn, the spot lights' among them, so what stands there now, as this is recorded, may be a
+    // light's: every leech outside its picture and left out for a frame, one frame in fourteen before the
+    // Leechmonger until 2026-12-31. `rows` and `jit` where they are not in the mirror.)
+    let view = if view_by_gpu() && ex.mirror.contains(at(2), 0x1c8) { device(at(2)) } else { 0 };
     let (d_inst, d_list, d_args) = (device(inst.base), device(list.base), device(args));
     // The list's address entry in the record, by its address (128-aligned, what is left over in the range)
     // and its bytes.
@@ -215,7 +226,7 @@ pub(super) fn arm(ex: &mut Exec, pass: Pass, prog: &Prog, w: &Writer, vrec: &mut
     let threads = many.next_multiple_of(64);
     // (`marks`: the bytes of who was seen in the last frame, who is now, and who went in the first draw.)
     let job = |flags: u32, out: u64, rec: u64, marks: [u64; 3]| {
-        let mut j: Vec<u8> = Vec::with_capacity(224);
+        let mut j: Vec<u8> = Vec::with_capacity(232);
         for a in [d_inst, d_list, out, d_args, rec] {
             j.extend(a.to_le_bytes());
         }
@@ -228,6 +239,7 @@ pub(super) fn arm(ex: &mut Exec, pass: Pass, prog: &Prog, w: &Writer, vrec: &mut
         for x in [cap, inst.records] {
             j.extend(x.to_le_bytes());
         }
+        j.extend(view.to_le_bytes());
         j
     };
     if pass == Pass::After {

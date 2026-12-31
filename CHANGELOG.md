@@ -2,6 +2,23 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.12
+
+- The leeches of 5-1 no longer vanish for single frames. The port leaves out leeches that cannot be seen, and in some frames judged them by a
+  lamp's view and not by the camera's.
+- The far haze of 2-1 no longer flashes. In one frame of five to twenty it lost a layer, because two drawing passes into the same picture
+  could overlap.
+- The game no longer stops when one of its own scripts fails, as it did in the fight with the Old Monk (3-3). A console writes such an
+  error to its log and plays on; the port could not come back from it.
+- No more single frames of thick white fog. When the game first draws its smoke at half size, the port could miss that the picture had been
+  cleared and laid the smoke over what was left in memory (seen in 3-2, about once in 25 returns to life).
+- Textures and reflections show their new content at once when the game moves them in memory. Before, a wall could stand in all the
+  colours of the rainbow for up to a third of a second after a jump to another place. For this the game's code is built once more after
+  this update: about four minutes on an M3 Max. Your saves stay as they are.
+- 4,500 more shader variants, met in long play and in tours of all levels, are prepared before the game. The shaders are prepared once more after this update: one to two
+  minutes on an M3 Max.
+- The sky a level takes its indirect light from is cleared to the game's own colour instead of black. No difference to be seen so far.
+
 ## 0.1.11
 
 - After the update to 0.1.10 the first look at almost every place could stand still for a moment, up to 285 ms. The update had made the

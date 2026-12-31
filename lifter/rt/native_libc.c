@@ -6,10 +6,15 @@
  * copied bytes before what the title stores next (x86's order: a flag that says they are there). */
 #include <string.h>
 #include "lifted.h"
+void ds_copied(uint64_t at, uint64_t n); /* rt_arm64.c */
 void L_3803c00(Ctx *c) {
     uint64_t d = c->rdi;
-    memmove((void *)(uintptr_t)d, (const void *)(uintptr_t)c->rsi, c->rdx);
+    uint64_t n = c->rdx;
+    memmove((void *)(uintptr_t)d, (const void *)(uintptr_t)c->rsi, n);
     __asm__ volatile("dmb ishst\n dmb ishld" ::: "memory");
+    /* (dsport is told of the larger ones: a texture's new bytes. macOS does not say who wrote where, and a texture found
+     * changed by looking alone stood up to half a second with what its memory held before, 2026-12-31.) */
+    if (n >= 4096) ds_copied(d, n);
     c->rax = d;
     c->rsp += 8;
 }
@@ -191,4 +196,65 @@ void L_d2efb0(Ctx *c) {
     static _Atomic unsigned long long n;
     unsigned long long k = ++n;
     if (!(k & (k - 1))) fprintf(stderr, "lifted: an event listener was ended before it was made, %llu so far\n", k);
+}
+
+/* The errors of the title's scripts (Lua): luaD_throw (0x11fc960) jumps back to luaD_rawrunprotected (0x11fc990), which called
+ * the script. The title's own longjmp puts the registers back and "returns" to the place of setjmp; lifted, a return only goes
+ * to the function that called, so the title ran into the ud2 behind it and stopped: at 3-3's Old Monk, twice in the same
+ * place, 2026-12-31. A console catches the error, writes it to its log and plays on. Here both do the title's own steps with
+ * the Mac's setjmp. The place to jump to lies where the title's own registers lay, in its lua_longjmp on the guest's stack:
+ * +0 the one before, +8 the registers (0x60 bytes), +0x68 the error's number.
+ * DS_SCRIPT_ERRORS=0: the lifted ones, as before. DS_TEST_SCRIPT_ERROR=<n>: every n-th call of a script fails ("not enough
+ * memory", thrown in the script's place). */
+#include <setjmp.h>
+#define CATCH_MARK 0x4c75614361746368ull
+typedef struct { uint64_t mark, at; jmp_buf jb; } Catch;
+static int catch_off = -1, catch_test;
+static _Atomic unsigned catch_calls;
+void L_11fc990_lifted(Ctx *c);
+void L_11fc960_lifted(Ctx *c);
+#define G64(a) (*(volatile uint64_t *)(uintptr_t)(a))
+#define G32(a) (*(volatile uint32_t *)(uintptr_t)(a))
+void L_11fc990(Ctx *c) {
+    if (catch_off < 0) {
+        const char *v = getenv("DS_SCRIPT_ERRORS"), *t = getenv("DS_TEST_SCRIPT_ERROR");
+        catch_test = t ? atoi(t) : 0; catch_off = v && *v == '0';
+    }
+    if (catch_test && c->rsi == g_ib + 0x11fb120ull && ++catch_calls % (unsigned)catch_test == 0) { c->rsi = g_ib + 0x11fc960ull; c->rdx = 4; }
+    if (catch_off) { L_11fc990_lifted(c); return; }
+    Catch k;
+    const uint64_t L = c->rdi, sp = c->rsp, at = sp - 0xa0; /* (its frame: five registers, then 0x80 bytes) */
+    const uint64_t keep[6] = {c->rbx, c->rbp, c->r12, c->r13, c->r14, c->r15};
+    const X87 x87 = g_x87;
+    k.mark = CATCH_MARK; k.at = at;
+    G64(at) = G64(L + 0x90);
+    G64(at + 8) = CATCH_MARK;
+    G64(at + 16) = (uint64_t)(uintptr_t)&k;
+    G32(at + 0x68) = 0;
+    G64(L + 0x90) = at;
+    if (!_setjmp(k.jb)) {
+        const uint64_t f = c->rsi;
+        c->rsi = c->rdx;
+        c->rsp = sp - 0xa8 - 8;
+        G64(c->rsp) = g_ib + 0x11fc9f6ull;
+        rt_dispatch(c, f);
+    } else {
+        g_x87 = x87;
+    }
+    k.mark = 0;
+    c->rbx = keep[0]; c->rbp = keep[1]; c->r12 = keep[2]; c->r13 = keep[3]; c->r14 = keep[4]; c->r15 = keep[5];
+    G64(L + 0x90) = G64(at);
+    c->rax = G32(at + 0x68);
+    c->rsp = sp + 8;
+}
+void L_11fc960(Ctx *c) {
+    const uint64_t at = G64(c->rdi + 0x90);
+    if (!at || catch_off || G64(at + 8) != CATCH_MARK) { L_11fc960_lifted(c); return; }
+    Catch *k = (Catch *)(uintptr_t)G64(at + 16);
+    if (k->mark != CATCH_MARK || k->at != at) { L_11fc960_lifted(c); return; }
+    G32(at + 0x68) = (uint32_t)c->rsi;
+    static _Atomic unsigned long long n;
+    unsigned long long m = ++n;
+    if (!(m & (m - 1))) fprintf(stderr, "lifted: a script's error (%u) was thrown and caught, %llu so far\n", (uint32_t)c->rsi, m);
+    _longjmp(k->jb, 1);
 }

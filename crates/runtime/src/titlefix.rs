@@ -1016,8 +1016,17 @@ extern "C" fn cmesh_unload_native(regs: *const u64, i: u32) {
 /// The handler each native hook runs (`apply_native`), by fix index.
 static NATIVE: std::sync::OnceLock<Vec<Option<extern "C" fn(*const u64, u32)>>> = std::sync::OnceLock::new();
 
+/// Not a fix: the library tells of a copy of the title's of 4 KiB or more (lifter/rt, `ds_copied`).
+const COPIED: u32 = 0x7fff_0001;
+
 /// The lifted code's hook (`lifted`): the fix's handler when it is applied.
 pub extern "C" fn native_hook(regs: *mut u64, i: u32) {
+    if i == COPIED {
+        // SAFETY: two words of the library's (`ds_copied`).
+        let (at, n) = unsafe { (*regs, *regs.add(1)) };
+        crate::native_rt::tex::copied(at, n);
+        return;
+    }
     if let Some(Some(h)) = NATIVE.get().and_then(|v| v.get(i as usize)) {
         h(regs, i);
     }

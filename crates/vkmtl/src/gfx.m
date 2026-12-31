@@ -1480,10 +1480,15 @@ static void encode_pass(VkmCmd *c) {
         if (n >= 5 && fs_ab()) fs_k = vkm_ab("f0") ? 1 : vkm_ab("ft") ? 2 : 0;
         by_stage |= vkm_ab("rb");
     }
-    BOOL qb = vkm_qbar(c, nf > 0);
+    // (For the target alone the pixels wait for the pixels; the vertices need not.)
+    BOOL again = vkm_target_again(c, c->pass), px = again && !nf && !(vkm_phase && vkm_ab("xf"));
+    BOOL qb = vkm_qbar(c, nf > 0 || again);
+    vkm_target_note(c, c->pass);
     vkm_bstat[qb ? 4 : 5]++;
     if (qb) {
-        if (by_stage) {
+        if (px) {
+            [e barrierAfterQueueStages:MTLStageFragment | MTLStageTile beforeStages:MTLStageFragment | MTLStageTile visibilityOptions:MTL4VisibilityOptionDevice];
+        } else if (by_stage) {
             [e barrierAfterQueueStages:MTLStageDispatch | MTLStageBlit beforeStages:MTLStageVertex | MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
             [e barrierAfterQueueStages:MTLStageVertex | MTLStageFragment beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
         } else {
@@ -1692,7 +1697,8 @@ static void blit_scaled(VkmCmd *c, VkmImage *src, VkmImage *dst, const VkImageBl
     rp.renderTargetHeight = dh;
     id<MTL4RenderCommandEncoder> e = [c.cb renderCommandEncoderWithDescriptor:rp];
     if (!e) { static atomic_int n; if (atomic_fetch_add(&n, 1) < 5) vkm_log("vkmtl: no blit encoder %ux%u", (unsigned)dw, (unsigned)dh); }
-    if (vkm_qbar(c, NO)) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    if (vkm_qbar(c, vkm_target_again(c, rp))) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    vkm_target_note(c, rp);
     [c->btable setAddress:rb.gpuAddress + ro atIndex:0];
     [c->btable setTexture:src.tex.gpuResourceID atIndex:0];
     [c->btable setSamplerState:blit_sampler(d, f == VK_FILTER_LINEAR).gpuResourceID atIndex:0];

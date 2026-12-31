@@ -213,6 +213,12 @@ static void stats(char *out, unsigned long n) {
     snprintf(out, n, "this thread: %llu host calls, %llu guest calls from the host; functions not lifted reached: %llu", n_hle, n_guest, g_missing);
 }
 
+/* The title copied `n` bytes to `at` (native_libc.c). By the hooks' call, with an index no fix has: a dsport that does not
+ * know it does nothing. */
+void ds_copied(uint64_t at, uint64_t n) {
+    uint64_t r[2] = {at, n};
+    if (H.hook) H.hook(r, 0x7fff0001u);
+}
 int ds_lifted_init(const DsHost *h, DsLifted *out) {
     if (h->version != DS_ABI) return -1;
     H = *h;

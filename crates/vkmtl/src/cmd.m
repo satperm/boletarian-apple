@@ -342,11 +342,59 @@ void vkm_tiles(MTL4RenderPassDescriptor *p, id<MTL4RenderCommandEncoder> e) {
     }
 }
 
+// Two passes on end into one target with no Vulkan barrier between them: the title asks for none, as the console's and a
+// desktop's GPU keep the order of what is drawn into a target. Metal 4 does not: the second pass may load the target's tiles
+// before the first has stored them. In 2-1 the far haze lost a layer so in one frame of five (2026-12-31).
+// `VKM_TARGET_BAR=0`: no barrier there, as before.
+static BOOL target_bar(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VKM_TARGET_BAR"); on = !(v && !strcmp(v, "0")); }
+    return on;
+}
+typedef struct { const void *tex; uint32_t level, slice; } Target;
+static uint32_t targets(MTL4RenderPassDescriptor *p, Target t[10]) {
+    uint32_t n = 0;
+    for (int i = 0; i < 10; i++) {
+        MTLRenderPassAttachmentDescriptor *a = i < 8 ? (MTLRenderPassAttachmentDescriptor *)p.colorAttachments[i] : i == 8 ? (MTLRenderPassAttachmentDescriptor *)p.depthAttachment : (MTLRenderPassAttachmentDescriptor *)p.stencilAttachment;
+        id<MTLTexture> x = a.texture;
+        if (!x) continue;
+        id<MTLTexture> up = x.parentTexture;
+        t[n++] = (Target){(__bridge const void *)(up ? up : x), (uint32_t)(a.level + (up ? x.parentRelativeLevel : 0)), (uint32_t)(p.renderTargetArrayLength > 1 ? 0xffff : a.slice + a.depthPlane + (up ? x.parentRelativeSlice : 0))};
+    }
+    return n;
+}
+BOOL vkm_target_again(VkmCmd *c, MTL4RenderPassDescriptor *p) {
+    if (!target_bar() || !c->nwrote || c->qpend) return NO;
+    if (vkm_phase && vkm_ab("xt")) return NO; // (`xt` of `vkm_ab`: what it costs)
+    Target t[10];
+    uint32_t n = targets(p, t);
+    BOOL again = c->nwrote > 24;
+    for (uint32_t i = 0; i < n && !again; i++)
+        for (uint32_t k = 0; k < c->nwrote && !again; k++)
+            again = c->wrote[k].tex == t[i].tex && c->wrote[k].level == t[i].level && (c->wrote[k].slice == t[i].slice || c->wrote[k].slice == 0xffff || t[i].slice == 0xffff);
+    if (again) {
+        static _Atomic unsigned long long times;
+        unsigned long long k = atomic_fetch_add(&times, 1) + 1;
+        if (k <= 4 || !(k & (k - 1))) vkm_log("vkmtl: a target drawn into again with no barrier asked for: one put in (%llu so far; %lux%lu)", k, (unsigned long)p.renderTargetWidth, (unsigned long)p.renderTargetHeight);
+    }
+    return again;
+}
+void vkm_target_note(VkmCmd *c, MTL4RenderPassDescriptor *p) {
+    if (!target_bar()) return;
+    Target t[10];
+    uint32_t n = targets(p, t);
+    for (uint32_t i = 0; i < n; i++) {
+        if (c->nwrote >= 24) { c->nwrote = 25; return; } // (too many to know: the next pass waits)
+        c->wrote[c->nwrote].tex = t[i].tex, c->wrote[c->nwrote].level = t[i].level, c->wrote[c->nwrote++].slice = t[i].slice;
+    }
+}
+
 BOOL vkm_qbar(VkmCmd *c, BOOL force) {
     static int lazy = -1;
     if (lazy < 0) lazy = !(getenv("VKM_LAZY_BAR") && !strcmp(getenv("VKM_LAZY_BAR"), "0"));
     BOOL b = !lazy || force || c->qpend;
     c->qpend = NO;
+    if (b) c->nwrote = 0;
     if (b && vkm_phase && vkm_ab("nq")) return NO;
     // (`b8` of `vkm_ab`, a bound: no barrier between two such passes on end.)
     BOOL on_end = slices && slices_before;
@@ -1096,7 +1144,8 @@ static void clear_pass_(VkmCmd *c, VkmImage *im, uint32_t level, uint32_t layer,
         rp.renderTargetHeight = MAX(1u, im.extent.height >> level);
     }
     id<MTL4RenderCommandEncoder> r = [c.cb renderCommandEncoderWithDescriptor:rp];
-    if (vkm_qbar(c, NO)) [r barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    if (vkm_qbar(c, vkm_target_again(c, rp))) [r barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    vkm_target_note(c, rp);
     [r endEncoding];
 }
 

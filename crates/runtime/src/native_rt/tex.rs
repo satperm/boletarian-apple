@@ -192,6 +192,66 @@ pub fn pre_take(base: u64, size: u64) {
     let _ = tx.send((base, size));
 }
 
+/// The title's copies over textures since the last look: the texture's base, and what of its memory (`copied`).
+static COPIED: parking_lot::Mutex<Vec<(u64, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+/// Copies told of, their KiB, those over a texture, and the time taken (ns).
+static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The title copied `n` bytes to `base` (its libc's memcpy, by the lifted library, on the title's thread right after the copy).
+/// macOS has no write watch, so a texture whose memory got new bytes was found by looking: at most every 32nd flip, and until
+/// then it was drawn with what lay there before. In 86 minutes of play on the M5 Pro 2,963 of 4,368 changed parts in the title's
+/// graphics pages were found so. After a jump in 1-2 textures held another resource's bytes for 21 frames: walls in all the
+/// rainbow's colours (2026-12-31). `DS_NATIVE_TEX_COPIED=0`: by looking alone, as before; `=1`: looked at from the next flip,
+/// not filled again before the next draw (`Reg::tex_copied_now`): one frame of the rainbow was left so.
+pub fn copied(base: u64, n: u64) {
+    if copied_mode() == 0 {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut at = Vec::new();
+    super::watch::copied(base, n, &mut at);
+    COPIES[0].fetch_add(1, Ordering::Relaxed);
+    COPIES[1].fetch_add(n >> 10, Ordering::Relaxed);
+    if !at.is_empty() {
+        COPIES[2].fetch_add(1, Ordering::Relaxed);
+        let mut g = COPIED.lock();
+        for a in at {
+            // (Neighbouring copies as one; past 4,096 the checks find them, as they did.)
+            if let Some(e) = g.iter_mut().rev().take(16).find(|e| e.0 == a && base <= e.2 && e.1 <= base + n) {
+                (e.1, e.2) = (e.1.min(base), e.2.max(base + n));
+            } else if g.len() < 4096 {
+                g.push((a, base, base + n));
+            }
+        }
+        if copied_mode() == 2 {
+            COPIED_NEW.store(true, Ordering::Release);
+        }
+    }
+    COPIES[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// What `copied` noted since the last call: (base, from, to).
+pub fn take_copied() -> Vec<(u64, u64, u64)> {
+    let mut g = COPIED.lock();
+    COPIED_NEW.store(false, Ordering::Relaxed);
+    std::mem::take(&mut *g)
+}
+
+/// `copied` noted a base since `take_copied`: textures to fill again before the next draw or dispatch.
+static COPIED_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn copied_new() -> bool {
+    COPIED_NEW.load(Ordering::Relaxed)
+}
+
+/// 0, 1 or 2 (`copied`).
+fn copied_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| if !super::own() || !super::exec::alone() { 0 } else { match std::env::var("DS_NATIVE_TEX_COPIED").ok().as_deref() { Some("0") => 0, Some("1") => 1, _ => 2 } })
+}
+
+/// Textures filled again before a draw, and the time of it (ns), `Reg::tex_copied_now`.
+pub static REFILLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// `DS_NATIVE_FILL_GPU_ZEROS=0`: a first fill's parts not mapped staged as zeros, as before
 /// 2026-12-06 night (for the A/B).
 fn gpu_zeros() -> bool {
@@ -352,6 +412,14 @@ impl Plan {
 
     /// Part `i`'s tiled bytes in guest memory: their offset from the base and length (a level in
     /// the mip tail: the tail's block, which the tail's levels share).
+    /// The parts any of these ranges (from, to; guest addresses, the texture's at `base`) reaches.
+    pub fn parts_in(&self, base: u64, at: &[(u64, u64)]) -> Vec<usize> {
+        (0..self.parts()).filter(|&i| {
+            let (o, l) = self.range(i);
+            at.iter().any(|&(a, e)| a < base + o + l && base + o < e)
+        }).collect()
+    }
+
     pub fn range(&self, i: usize) -> (u64, u64) {
         match &self.lay {
             Lay::D3(l) => (0, l.size()),
@@ -680,6 +748,8 @@ fn calm_report() {
             crate::info!("native textures: checks: {:.0} MiB a second read whole, the thread {:.1} % busy; {} looks at points, {} parts changed there, {} changes only a whole read found", (b - b0) as f64 / 1048576.0 / s, (us - us0) as f64 / 1e4 / s, LOOKS.load(Ordering::Relaxed), LOOK_HITS.load(Ordering::Relaxed), LOOK_MISSES.load(Ordering::Relaxed));
             crate::info!("native textures: read whole since the start, MiB by why (its turn, points, told): block {:?}, depth {:?}, large {:?}, other {:?}", why(0), why(1), why(2), why(3));
             crate::info!("native textures: changed parts by allocator (told + found by looking): {}", found_line());
+            let c = |k: usize| COPIES[k].load(Ordering::Relaxed);
+            crate::info!("native textures: copies of the title's told of: {} of {} MiB, {} over a texture, {:.1} ms; filled again before a draw {} times, {:.1} ms", c(0), c(1) >> 10, c(2), c(3) as f64 / 1e6, REFILLS[0].load(Ordering::Relaxed), REFILLS[1].load(Ordering::Relaxed) as f64 / 1e6);
             if let Some(m) = MOST.lock().take() {
                 let mut v: Vec<_> = m.into_iter().collect();
                 v.sort_by_key(|(_, (b, ..))| std::cmp::Reverse(b[0] + b[1]));
@@ -949,10 +1019,19 @@ fn fill_piece(j: FillJob) {
 /// mapped parts detiled straight into them and the others zeroed, by the fill thread (its
 /// submission waits for that, `fill_async`) or here. The parts zeroed.
 pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, region: u32) -> Result<Vec<u32>, String> {
+    fill(ex, img, base, plan, region, None)
+}
+
+/// `first_fill`; `again`: these parts alone, of a texture in use; those not mapped now are left as they are (work of a
+/// frame before may still read them).
+pub fn fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, region: u32, again: Option<Vec<usize>>) -> Result<Vec<u32>, String> {
     let t0 = std::time::Instant::now();
     let mut pages = Vec::new();
-    let _ = super::watch::take(base, plan.size, &mut pages, Some(region), 4);
-    let _ = super::watch::take_dirty(region);
+    // (Again: the marks stay, for the checks.)
+    if again.is_none() {
+        let _ = super::watch::take(base, plan.size, &mut pages, Some(region), 4);
+        let _ = super::watch::take_dirty(region);
+    }
     add(FILL_TAKE_US, t0.elapsed().as_micros() as u64);
     if !pages.is_empty() {
         add(FILL_TAKE_HIT, 1);
@@ -966,7 +1045,8 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
     // GPU, not staged: two thirds of the first fills' bytes were such zeros, written by the fill
     // thread and copied over the bus, runs -222723 to -223527. One mapped since is copied in at
     // its next check, as one the fill found unmapped.)
-    let all: Vec<usize> = (0..n).collect();
+    let keep = again.is_some();
+    let all: Vec<usize> = again.unwrap_or_else(|| (0..n).collect());
     let staged: Vec<usize> = if seen.is_some() || !gpu_zeros() {
         all
     } else {
@@ -974,8 +1054,9 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
         if t.whole {
             all
         } else {
-            let (m, u): (Vec<usize>, Vec<usize>) = all.into_iter().partition(|&p| t.parts[p]);
-            if !u.is_empty() {
+            let (m, u): (Vec<(usize, usize)>, Vec<(usize, usize)>) = all.into_iter().enumerate().partition(|&(k, _)| t.parts[k]);
+            let (m, u): (Vec<usize>, Vec<usize>) = (m.into_iter().map(|p| p.1).collect(), u.into_iter().map(|p| p.1).collect());
+            if !u.is_empty() && !keep {
                 let lp: Vec<(u32, u32)> = u.iter().map(|&p| plan.level_layer(p)).collect();
                 ex.zero_parts(img, &lp)?;
                 for &p in &u {
@@ -1113,6 +1194,10 @@ pub struct Ready {
 }
 
 impl Ready {
+    pub fn part_ids(&self) -> Vec<usize> {
+        self.parts.iter().map(|p| p.0).collect()
+    }
+
     /// The parts it copies in.
     pub fn parts_len(&self) -> usize {
         self.parts.len()

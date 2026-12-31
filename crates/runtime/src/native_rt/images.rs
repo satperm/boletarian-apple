@@ -744,6 +744,9 @@ pub struct Reg {
     gpu_made: HashSet<(u64, u32, u32, u32)>,
     /// Native textures given up since the checking thread's last batch (key, generation).
     ntex_forgot: Vec<(ImageKey, u64)>,
+    /// The textures filled again before a draw (`tex_copied_now`) and the flip of it, and the bases for the next flip's look.
+    refilled: HashMap<ImageKey, u64>,
+    copied_left: Vec<u64>,
     /// Native textures: `new_image`'s caller makes the image to write it (a target, a storage
     /// view), and the T# `image_for` resolves (a fill is planned by it).
     for_write: bool,
@@ -2651,6 +2654,37 @@ impl Reg {
         }
     }
 
+    /// Before a draw or dispatch: the textures the title copied into (`super::tex::copied`) filled again from guest memory,
+    /// the parts copied into. The copy came before the submission of the work that reads it, so that work sees
+    /// it. The flip's look follows all the same (`tex_tick`): what the title writes there by other means is its to find.
+    pub fn tex_copied_now(&mut self, ex: &mut Exec) {
+        let t0 = std::time::Instant::now();
+        let mut by_base: HashMap<u64, Vec<(u64, u64)>> = HashMap::default();
+        for (b, from, to) in super::tex::take_copied() {
+            by_base.entry(b).or_default().push((from, to));
+        }
+        for (b, at) in by_base {
+            let keys: Vec<ImageKey> = self.at_base.get(&b).into_iter().flatten().filter(|k| self.ntex.contains_key(k)).copied().collect();
+            for k in keys {
+                let parts = self.ntex[&k].plan.parts_in(b, &at);
+                if !parts.is_empty() {
+                    self.refilled.insert(k, self.now);
+                    self.tex_refill(ex, &k, parts);
+                }
+            }
+            self.copied_left.push(b);
+        }
+        super::tex::REFILLS[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// These parts of a texture, those mapped, copied in from guest memory as it is now.
+    fn tex_refill(&mut self, ex: &mut Exec, k: &ImageKey, parts: Vec<usize>) {
+        let (Some(n), Some(img)) = (self.ntex.get(k), self.images.get(k)) else { return };
+        if super::tex::fill(ex, &img.n, k.base, &n.plan, n.region, Some(parts)).is_ok() {
+            super::tex::REFILLS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Native textures, at a flip: the checking thread's changed parts copied in, then the next
     /// textures handed to it (`super::tex`): those bound in the last `RETEX_RECENT` title flips in
     /// turns of `DS_NATIVE_ALONE_RETEX_EVERY` (4), and at every flip the new ones (`retex_fresh`)
@@ -2659,6 +2693,11 @@ impl Reg {
         for r in super::tex::take_ready() {
             let (Some(n), Some(img)) = (self.ntex.get(&r.key).or_else(|| self.cpu_fed.get(&r.key)), self.images.get(&r.key)) else { continue };
             if n.generation != r.generation {
+                continue;
+            }
+            // (Filled again meanwhile: these bytes may be from before that. As its memory is now, then.)
+            if self.refilled.contains_key(&r.key) {
+                self.tex_refill(ex, &r.key, r.part_ids());
                 continue;
             }
             if self.cpu_fed.contains_key(&r.key) {
@@ -2741,6 +2780,9 @@ impl Reg {
                 }
             }
         }
+        let copied: HashSet<u64> = super::tex::take_copied().into_iter().map(|c| c.0).chain(self.copied_left.drain(..)).collect();
+        let now = self.now;
+        self.refilled.retain(|_, at| now.saturating_sub(*at) <= 4);
         let images = &self.images;
         let jobs: Vec<super::tex::Job> = self
             .ntex
@@ -2749,7 +2791,7 @@ impl Reg {
             .enumerate()
             .filter_map(|(i, (k, n))| {
                 let img = images.get(k)?;
-                let due = (tf.saturating_sub(img.last) <= RETEX_RECENT && i % every == phase) || tf.saturating_sub(img.first) <= fresh || streamed.contains(&k.base);
+                let due = (tf.saturating_sub(img.last) <= RETEX_RECENT && i % every == phase) || tf.saturating_sub(img.first) <= fresh || streamed.contains(&k.base) || copied.contains(&k.base);
                 due.then(|| super::tex::Job { key: *k, generation: n.generation, base: k.base, plan: n.plan.clone(), region: n.region, zeroed: n.zeroed.clone() })
             })
             .collect();

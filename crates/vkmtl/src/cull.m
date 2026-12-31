@@ -17,6 +17,7 @@ static const char *SRC =
     "  float vp[6];\n"
     "  ulong prev, cur, mark;\n"
     "  uint most, ids;\n"
+    "  ulong view;\n"
     "};\n"
     // The instance's box on the screen: gone when it is beside the picture, or when each texel it could
     // touch holds something nearer than the box's nearest corner.
@@ -30,12 +31,16 @@ static const char *SRC =
     "  lo.xy -= w; hi.xy += w;\n"
     "  float2 a = 1e9f, b = -1e9f;\n"
     "  float n = 0;\n"
+    // (The view's constants as the GPU's own work left them for this pass; `row` and `jit` without their address.)
+    "  float4 row[4]; float2 jit = float2(j.jit);\n"
+    "  for (uint k = 0; k < 4; k++) row[k] = j.view ? ((device const float4 *)(j.view + 0xc0))[k] : float4(j.row[k]);\n"
+    "  if (j.view) jit = *(device const float2 *)(j.view + 0x1c0);\n"
     "  for (uint c = 0; c < 8; c++) {\n"
     "    float4 p = float4(c & 1 ? hi.x : lo.x, c & 2 ? hi.y : lo.y, c & 4 ? hi.z : lo.z, 1);\n"
     "    float4 q = float4(dot(mx, p), dot(my, p), dot(mz, p), 1);\n"
-    "    float4 s = float4(dot(float4(j.row[0]), q), dot(float4(j.row[1]), q), dot(float4(j.row[2]), q), dot(float4(j.row[3]), q));\n"
+    "    float4 s = float4(dot(row[0], q), dot(row[1], q), dot(row[2], q), dot(row[3], q));\n"
     "    if (!(s.w > 0.05f)) return true;\n"
-    "    s.xy += float2(j.jit) * s.w;\n"
+    "    s.xy += jit * s.w;\n"
     "    float3 d = s.xyz / s.w;\n"
     "    a = min(a, d.xy); b = max(b, d.xy); n = max(n, d.z);\n"
     "  }\n"

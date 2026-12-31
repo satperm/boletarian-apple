@@ -366,7 +366,12 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
 /// 6: those of a tour of the 97 points of interest of all 16 levels (2026-12-28).
 /// 7: the pixel programs that ask which side of a surface they draw (`trcache::front_bits`, 2026-12-30): 685 of 8,973.
 /// 8: the variants an M5 Pro had met by 2026-12-30, 1,612 compute and 465 graphics, and 39 of a tour of all levels.
-const PAIRS: u32 = 8;
+/// 9: those of its next 3 h 19 min and of a session on an M3 Max (2026-12-30): 781 compute, 324 graphics.
+/// 10: those of two days' tours of all levels, arenas and views (2026-12-31): 53 compute, 588 graphics.
+/// 11: those an M5 Pro met in play on 30 and 31 December: 916 compute, 157 graphics.
+/// 12: those of its next hours of play (2026-12-31): 799 compute, 399 graphics.
+/// 13: those of the evening of 31 December, 3-3 among them: 382 compute, 117 graphics.
+const PAIRS: u32 = 13;
 
 /// `PAIRS`, and with it the build's form of the libraries' names (`names_form`). An update whose layer writes the programs'
 /// texts by other sources knows none of the names, and every program met for the first time then had its text made once more

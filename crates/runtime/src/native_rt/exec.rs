@@ -4337,6 +4337,19 @@ fn fill_scan() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_SCAN").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_LATE_CLEARS=0`: a clear of a target not drawn before, or whose image was given back, is lost, as before
+/// 2026-12-31 (`Front::late_clear`, `Run::kept_clear`).
+fn late_clears() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LATE_CLEARS").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_FIRST_TEXEL_CLEARS=0`: a clear by DCC key 0x10 takes the clear registers' colour, as before 2026-12-31.
+fn first_texel_clears() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FIRST_TEXEL_CLEARS").ok().as_deref() != Some("0"))
+}
+
 pub(crate) fn fill_wide() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_FILL_WIDE").ok().as_deref() != Some("0"))
@@ -11414,6 +11427,9 @@ pub struct Front {
     /// `metas` only for a write over one of them: the search for every range every dispatch
     /// writes was ~5% of the walk's thread in heavy views, run -062400). Only added to.
     meta_blocks: crate::gpu::fx::Set<u64>,
+    /// The last fills by one value (range, value, writer, flip): a target bound for the first time looks for its clear
+    /// among them (`late_clear`).
+    late_fills: std::collections::VecDeque<(u64, u64, u32, u64, u64)>,
     /// The images' bases the heap's views and the draws' targets name
     /// (`image_fills`).
     image_bases: BTreeSet<u64>,
@@ -11504,7 +11520,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { safe_from: 0, safe_said: 0, draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), bar_held: false, ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { safe_from: 0, safe_said: 0, draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), bar_held: false, ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), late_fills: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -14148,6 +14164,7 @@ impl Front {
                 crate::info!("native exec: watch at walk flip {}: a draw (vs {:016x}) into [{}]", self.flips, draw_prog, t.join(", "));
             }
         }
+        let mut late = Vec::new();
         for s in plan.colors.iter().flatten().chain(plan.depth.as_ref().map(|(d, _)| d)) {
             // (A layered depth surface is drawn a slice at a time, each draw's key naming the
             // layers up to its slice (`draws`): the key kept is the one with the most layers its
@@ -14185,6 +14202,12 @@ impl Front {
                 Some(old) if meta_layers_on() && old.layers > s.key.layers && crate::gpu::images::ImageKey { layers: s.key.layers, ..old } == s.key => old,
                 _ => s.key,
             };
+            // (A fill of the metadata earlier in the flip reached this surface only if the list named it, `meta_shares`;
+            // another surface drawn with the metadata in this flip may have been the fill's.)
+            let missed = match at {
+                Some(i) => !meta_shares(list, &list[i], flip),
+                None => true,
+            } && list.first().is_none_or(|f| f.2 != flip);
             let changed = match at {
                 Some(i) => {
                     let changed = list[i].0 != key;
@@ -14217,6 +14240,12 @@ impl Front {
                 }
             }
             self.image_bases.insert(s.key.base);
+            if missed && late_clears() {
+                late.push((key, s.meta, s.clear));
+            }
+        }
+        for (key, meta, clear) in late {
+            self.late_clear(key, meta, clear);
         }
         let vs_own_loads = self.own_loads(stages[vs.unwrap()].sources());
         let ps_own_loads = ps.map_or(Vec::new(), |i| self.own_loads(stages[i].sources()));
@@ -14696,10 +14725,35 @@ impl Front {
     /// A label or CP data write: performed in the mirror, its values the
     /// executor's promises; its page stays guest memory's (labels share
     /// pages with the CPU's frame data, and waits read the promises).
+    /// A target's metadata known only now, at its first draw (or its first in a while beside another of its metadata): the
+    /// fill of this flip that cleared it before the draw, which found no surface there, made its clear. (The title draws
+    /// its smoke at half the resolution for single frames in thousands: the smoke went over what the memory held.)
+    fn late_clear(&mut self, key: crate::gpu::images::ImageKey, meta: u64, clear: [u32; 2]) {
+        let flips = self.flips;
+        let hit = self.late_fills.iter().rev().take_while(|f| f.4 == flips).find_map(|f| match meta_per(&key) {
+            Some(per) => Some(layers_reached(meta, per, key.layers, f.0, f.1, true)).filter(|&m| m != 0).map(|m| (m, f.2, f.3)),
+            None => (f.0 <= meta && meta + 4 <= f.1).then_some((0, f.2, f.3)),
+        });
+        let Some((layers, v, writer)) = hit else { return };
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 40 || n.is_power_of_two() {
+            crate::info!("native exec: {:#x} {}x{}x{} {:?} drawn first at walk flip {flips}: its clear ({v:#x}) came before ({n} so far)", key.base, key.width, key.height, key.layers, key.format);
+        }
+        self.push_op(Op::FastClear(Box::new(FastClearOp { key, meta, clear, known: Some(v), layers, writer })));
+        self.stats.fast_clears += 1;
+    }
+
     /// The fast clears a write of [b, e) makes: an op after the write for each surface whose
     /// metadata it reaches (`known`: a fill's value; a fill must cover a block's first dword),
     /// the images sharing a block as `meta_shares` has them.
     fn fast_clears(&mut self, b: u64, e: u64, known: Option<u32>, writer: u64) {
+        if let Some(v) = known.filter(|_| e >= b + 256 && late_clears()) {
+            if self.late_fills.len() >= 64 {
+                self.late_fills.pop_front();
+            }
+            self.late_fills.push_back((b, e, v, writer, self.flips));
+        }
         if self.metas.is_empty() || e <= b {
             return;
         }
@@ -16427,6 +16481,8 @@ struct Lister {
     /// this one was a draw: a draw right after another with the same targets takes their views.
     last_tgt: Option<LastTargets>,
     prev_draw: bool,
+    /// Clears that found no image of their surface, with their flip (`kept_clear`).
+    kept_clears: Vec<(u64, FastClearOp)>,
     /// The buffers shared records are placed in (`RecRef::into_vec_in`): a draw's two stages.
     rec_bufs: [Vec<u32>; 2],
     member_tpl: Option<MemberTpl>,
@@ -16449,6 +16505,9 @@ struct Lister {
     /// (`predict`), and the probes that check them.
     fill_decisions: HashMap<(crate::gpu::images::ImageKey, u64), bool>,
     clear_decisions: HashMap<(u64, u64), Option<u32>>,
+    /// The texel a fill last stored at the start of every 256-byte block of an image's memory, by the image's
+    /// base: what a clear by DCC key 0x10 means (`first_texel_clears`). Taken by the clear that follows.
+    block_firsts: HashMap<u64, Vec<u8>>,
     probe_checks: Vec<ProbeCheck>,
     /// The image classes' vectors kept between commands: a draw's two stages', a dispatch's.
     cls_bufs: [Vec<(usize, rdna::translate::NumClass)>; 3],
@@ -21042,6 +21101,12 @@ impl Run {
         if self.lost.is_none() && crate::gpu::exec::DEVICE_LOST.load(Ordering::Relaxed) {
             self.report_lost(q, "lost as main's code saw it");
         }
+        // (Textures the title copied into since the last look, before work that may read them.)
+        if super::tex::copied_new() && matches!(o, Op::Draw(_) | Op::Dispatch(_)) {
+            doing("textures the title copied into");
+            let lx = self.k.sync();
+            lx.img.tex_copied_now(&mut lx.ex);
+        }
         // (The lister's queue, and with `DS_NATIVE_LANES=1` its lane, set at the op's first item,
         // `Lister::begin`.)
         self.k.want.q = q;
@@ -25117,6 +25182,23 @@ impl Lister {
         crate::info!("native exec: compare of {:016x} resource {} ({:?}) at view {i} without a depth variant at flip {}: its image {:?} (made {made}; the GPU's last write at executor flip {at:?} of {}, by {by:016x?}); at its base: {here}", prog.hash, h.resource, h.kind, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), k, self.flips);
     }
 
+    /// The clear that found no image of target `s` (`fast_clear`), if one waits: the image made and the clear done, before the
+    /// draw takes the image for its target.
+    fn kept_clear(&mut self, s: &super::draws::Surface) -> Result<(), String> {
+        let Some(i) = self.kept_clears.iter().position(|x| x.1.key == s.key) else { return Ok(()) };
+        let (flip, c) = self.kept_clears.swap_remove(i);
+        if flip != self.flips {
+            return Ok(());
+        }
+        self.img.target_view(&mut self.ex, s)?;
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 40 || n.is_power_of_two() {
+            crate::info!("native exec: {:#x} {}x{}x{} {:?} made at flip {flip} after its clear: cleared now ({n} so far)", s.key.base, s.key.width, s.key.height, s.key.layers, s.key.format);
+        }
+        self.fast_clear(c)
+    }
+
     /// A fast clear (`Front::fast_clears`): the executor's image of the
     /// surface cleared as main clears it at its next use, to the value the
     /// fill stored, else to what the metadata's first words hold in the
@@ -25128,6 +25210,10 @@ impl Lister {
         let k = self.img.resolved(&c.key);
         if !self.img.images.contains_key(&k) {
             self.stats.fc_no_image += 1;
+            if late_clears() {
+                self.kept_clears.retain(|x| x.1.key != c.key && x.0 + 1 >= self.flips);
+                self.kept_clears.push((self.flips, c));
+            }
             return Ok(());
         }
         let mut runs: Vec<(u64, u32, u32)> = Vec::new();
@@ -25210,6 +25296,19 @@ impl Lister {
                     ORDER_L.lock().push((self.seq, self.cur_queue, format!("a fast clear of {:#x} {:?}: depth {} stencil {:#x}", k.base, k.format, f32::from_bits(c.clear[0]), c.clear[1] & 0xFF)));
                 }
             } else {
+                // (Key 0x10: each block's colour is its first texel's, not the registers'. The title's capture of a
+                // level's sky for its indirect light clears a face so, to (0.0004, 0.0005, 0.0005) with the
+                // registers at 0; it was black here until 2026-12-31. PriSm5 found the key's meaning in another title.)
+                let by_first = if v == 0x1010_1010 { self.block_firsts.remove(&k.base) } else { None };
+                if let Some(TexelClear::Color(color)) = by_first.as_deref().and_then(|t| texel_clear(k.format, t)) {
+                    self.ex.clear_image_at(k.base, img, None, Some(color), first, count)?;
+                    self.stats.fc_applied += 1;
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::info!("native exec: {:#x} {}x{} {:?} cleared by its blocks' first texel, {:02x?}", k.base, k.width, k.height, k.format, by_first.unwrap_or_default());
+                    }
+                    continue;
+                }
                 match crate::gpu::exec::dcc_clear_color(v & 0xFF, k.format, c.clear) {
                     Ok(Some(color)) => self.ex.clear_image_at(k.base, img, None, Some(color), first, count)?,
                     Ok(None) => continue,
@@ -25303,6 +25402,12 @@ impl Lister {
                 // its bytes, positions with the same bytes together. `DS_NATIVE_FILL_WIDE=0`: an
                 // element of one texel alone, as before 2026-12-14.)
                 let el = &c.bytes[..c.size as usize];
+                if c.stride == 256 && unit > 0 && el.len() >= unit && first_texel_clears() {
+                    if self.block_firsts.len() > 256 {
+                        self.block_firsts.clear();
+                    }
+                    self.block_firsts.insert(k.base, el[..unit].to_vec());
+                }
                 // (Not a dense element (one every element's bytes, its texels unlike): each texel a
                 // copy region of its own, millions on a large image, left out as before.)
                 // (An element dense over the range too, its stride its size: every texel takes
@@ -27935,6 +28040,11 @@ impl Lister {
             let c = self.last_tgt.as_ref().unwrap();
             (c.2, c.3)
         } else {
+            if !self.kept_clears.is_empty() {
+                for s in p.colors.iter().flatten().chain(p.depth.as_ref().map(|(s, _)| s)) {
+                    self.kept_clear(s).map_err(|e| format!("a target's clear: {e}"))?;
+                }
+            }
             self.ex.lazy_armed.clear();
             self.img.frame_draw_ps = prec.as_ref().map_or(0, |x| x.1);
             let mut colors = [None; 8];
@@ -28515,7 +28625,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, partial: false, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), lane_copied: Default::default(), lane_gen: 0, gpu_ever: Pages::default(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), pending_max: 0, pending_prune: 256, gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), late: None, late_pages: Pages::default(), late_from: 0, own_thread: false, gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), pg_copy: BTreeMap::new(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, partial: false, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), lane_copied: Default::default(), lane_gen: 0, gpu_ever: Pages::default(), look_floor: 0, last_req: 0, pcopies: BTreeMap::new(), pcopy_span: None, pcopy_pruned: 0, pending_labels: BTreeMap::new(), pending_max: 0, pending_prune: 256, gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), label_by: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, last_wait: HashMap::new(), pending_writes: Default::default(), pending_fx: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), block_firsts: HashMap::new(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), variant_failed: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, kept_clears: Vec::new(), rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), late: None, late_pages: Pages::default(), late_from: 0, own_thread: false, gath_lanes: VecDeque::new(), label_rel: Default::default(), win_copy: Default::default(), pg_copy: BTreeMap::new(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

@@ -81,6 +81,8 @@ typedef struct VkmDsKey {
     id<MTL4ArgumentTable> btable; // the scaling blit's (a texture, a sampler, its constants)
     BOOL pbar;  
     BOOL tbar;  // a barrier after copies alone (`VKM_STAGE_BAR`: a Vulkan barrier from the transfer stage)  // a barrier for a pipeline change alone (`pre_dispatch`), no Vulkan barrier
+    uint32_t nwrote; // the targets drawn into since the last queue barrier (`vkm_target_again`)
+    struct { const void *tex; uint32_t level, slice; } wrote[24];
     BOOL qpend; // a Vulkan barrier since the last queue barrier (`vkm_qbar`), or the command buffer's start
 }
 @end
@@ -105,6 +107,10 @@ void vkm_prof_resolve(NSArray *recs);
 // with `VKM_LAZY_BAR=0` always, else only when a Vulkan barrier came since the last one (Vulkan
 // orders commands only across barriers) or `force`. Clears the pending barrier.
 BOOL vkm_qbar(VkmCmd *c, BOOL force);
+// Whether a pass draws into a target an earlier pass drew into with no queue barrier between them; its own targets noted
+// by `vkm_target_note`, after its `vkm_qbar`.
+BOOL vkm_target_again(VkmCmd *c, MTL4RenderPassDescriptor *p);
+void vkm_target_note(VkmCmd *c, MTL4RenderPassDescriptor *p);
 // The clear of `im` put off, recorded now (cmd.m).
 void vkm_settle(VkmCmd *c, VkmImage *im);
 MTLClearColor vkm_clear_color(MTLPixelFormat pf, const VkClearColorValue *col);

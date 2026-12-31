@@ -228,6 +228,18 @@ pub fn host_write_end(base: u64, len: u64) {
     mark(base, len, None, 7);
 }
 
+/// The title copied into [base, base+len): the regions there marked, their bases into `at` (once each).
+pub fn copied(base: u64, len: u64, at: &mut Vec<u64>) {
+    let mut g = TRACK.lock();
+    let Some(t) = g.as_mut() else { return };
+    t.each_overlapping(base, len, |_, r| {
+        r.mark(Some((base, len)));
+        if !at.contains(&r.base) {
+            at.push(r.base);
+        }
+    });
+}
+
 /// The mapping or protection of guest [base, base+len) changed (`memhooks`).
 pub fn remapped(base: u64, len: u64) {
     add(5, 1);

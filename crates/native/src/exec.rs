@@ -1179,18 +1179,22 @@ fn spv_dump(kind: char, prog: u64, key: u64, code: &[u32]) {
 }
 
 /// A pipeline made beside play that had no record in the store, named in the log: what the preparation missed (the
-/// first 200 of a session; none while preparing, `--native-prepare`).
+/// first 200 of a session, then every hundredth with its number; none while preparing, `--native-prepare`).
 fn unrecorded(m: crate::store::Made, since: Instant, what: impl FnOnce() -> String) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static SAID: AtomicU32 = AtomicU32::new(0);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if m != crate::store::Made::Compiled || !*ON.get_or_init(|| !std::env::args().any(|a| a == "--native-prepare")) || SAID.fetch_add(1, Ordering::Relaxed) >= 200 {
+    if m != crate::store::Made::Compiled || !*ON.get_or_init(|| !std::env::args().any(|a| a == "--native-prepare")) {
+        return;
+    }
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 200 && n % 100 != 0 {
         return;
     }
     if let Some(f) = crate::gpu::LOG.get() {
         let mut w = what();
         w.truncate(w.char_indices().nth(600).map_or(w.len(), |(i, _)| i));
-        f(&format!("native exec: a pipeline without a record, {:.0} ms: {w}", since.elapsed().as_secs_f64() * 1e3));
+        f(&format!("native exec: a pipeline without a record (number {n}), {:.0} ms: {w}", since.elapsed().as_secs_f64() * 1e3));
     }
 }
 
