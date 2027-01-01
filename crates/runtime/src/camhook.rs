@@ -34,7 +34,7 @@
 //! its stores, adds the mouse counts there: 2,000 counts as far as a second of full stick at
 //! the aim's yaw speed and zoom, the same angle per count on both axes.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The hooks are in place (`titlefix::apply`).
 static READY: AtomicBool = AtomicBool::new(false);
@@ -77,8 +77,11 @@ const AIM_PITCH_MAX: u64 = 0xD0;
 const AIM_PITCH_MIN: u64 = 0xD4;
 /// The aim's pitch rises for downward motion, as the free camera's.
 const AIM_PITCH_SIGN: f32 = 1.0;
-/// The gameplay camera's controller at its last update with free stick input.
-static LAST_CTL: AtomicU64 = AtomicU64::new(0);
+/// The player's position (+0x90..+0x98) and the camera's yaw as its controller held them at its last update with free
+/// stick input, `f32` bits. Copied there, while the controller is surely alive: the step's hook read them from the
+/// controller itself up to 250 ms later, and a level's unload in between gave its page back: a crash in our own
+/// `after_step` at a level load (2027-01-01, one load in some hundreds).
+static VIEW: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 /// The controllers seen (the first few logged).
 static SEEN: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
 
@@ -103,23 +106,21 @@ pub fn live() -> bool {
 /// The player's position as the gameplay camera's controller keeps it (+0x90..+0x98; its
 /// last update with free stick input within 250 ms): for speed checks (`gamestep::walktest`).
 pub fn player_pos() -> Option<[f32; 3]> {
-    let ctl = LAST_CTL.load(Ordering::Relaxed);
     let t = LAST_MS.load(Ordering::Relaxed);
-    if ctl == 0 || t == 0 || now_ms().saturating_sub(t) > 250 || !FREE.load(Ordering::Relaxed) {
+    if t == 0 || now_ms().saturating_sub(t) > 250 || !FREE.load(Ordering::Relaxed) {
         return None;
     }
-    Some([rdf(ctl + 0x90), rdf(ctl + 0x94), rdf(ctl + 0x98)])
+    Some([0, 1, 2].map(|i| f32::from_bits(VIEW[i].load(Ordering::Relaxed))))
 }
 
 /// The gameplay camera's yaw (radians; its last update with free stick input within 250 ms):
 /// for speed checks (`gamestep::turntest`).
 pub fn camera_yaw() -> Option<f32> {
-    let ctl = LAST_CTL.load(Ordering::Relaxed);
     let t = LAST_MS.load(Ordering::Relaxed);
-    if ctl == 0 || t == 0 || now_ms().saturating_sub(t) > 250 || !FREE.load(Ordering::Relaxed) {
+    if t == 0 || now_ms().saturating_sub(t) > 250 || !FREE.load(Ordering::Relaxed) {
         return None;
     }
-    Some(rdf(ctl + YAW))
+    Some(f32::from_bits(VIEW[3].load(Ordering::Relaxed)))
 }
 
 fn rd32(a: u64) -> u32 {
@@ -144,7 +145,9 @@ pub extern "C" fn stick_hook(regs: *const u64, _arg: u32) {
         return;
     }
     STATS[1].fetch_add(1, Ordering::Relaxed);
-    LAST_CTL.store(ctl, Ordering::Relaxed);
+    for (v, at) in VIEW.iter().zip([0x90, 0x94, 0x98, YAW]) {
+        v.store(rd32(ctl + at), Ordering::Relaxed);
+    }
     {
         let mut g = SEEN.lock();
         if !g.contains(&ctl) && g.len() < 16 {

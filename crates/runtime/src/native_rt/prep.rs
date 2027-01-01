@@ -139,7 +139,7 @@ pub(super) fn program(id: u64) -> Option<&'static Prog> {
         if p.id != id {
             return None;
         }
-        Some(&*Box::leak(Box::new(p)))
+        Some(super::shadow::keep(p))
     })();
     s.loaded.lock().insert(id, made);
     made

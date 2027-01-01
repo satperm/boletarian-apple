@@ -53,6 +53,10 @@ const PACK_MAX: u64 = 1 << 30;
 /// An index entry: its type, the kind, padding, the session, the key, the record's offset, pack
 /// and length, the hash of all before it (its low 32 bits), padding.
 const IDX_LEN: usize = 40;
+/// Entries of the index that say nothing any more before it is written anew (20 MB; few in the tests).
+fn index_surplus() -> usize {
+    if cfg!(test) { 50 } else { 500_000 }
+}
 const IDX_PUT: u8 = 1;
 const IDX_USE: u8 = 2;
 /// Packs smaller than this are never compacted.
@@ -436,6 +440,7 @@ impl Store {
         if !read_only {
             s.import_files();
             s.compact(budget);
+            s.trim_index();
         }
         let n = s.map.read().unwrap_or_else(|e| e.into_inner()).len() as u64;
         s.stats[S_RECORDS].store(n, Ordering::Relaxed);
@@ -824,6 +829,45 @@ impl Store {
             live >> 20,
             budget >> 20
         ));
+    }
+
+    /// The index written anew, an entry a pipeline, when more than `INDEX_SURPLUS` of its entries say nothing any more: a
+    /// session adds one for each pipeline it used (1.4 MB a start; 76 MB after 53 of them, 841 MB in a test's folder after
+    /// 1,898, all of it read at each start). The packs stay as they are. `DS_NATIVE_STORE_TRIM=0`: never, as before.
+    fn trim_index(&self) {
+        let path = self.dir.join("index.dat");
+        let had = std::fs::metadata(&path).map_or(0, |m| m.len() as usize / IDX_LEN);
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+        if had < map.len() + index_surplus() || std::env::var("DS_NATIVE_STORE_TRIM").ok().as_deref() == Some("0") {
+            return;
+        }
+        let t = Instant::now();
+        let mut index = Vec::with_capacity(map.len() * IDX_LEN);
+        for (k, e) in map.iter() {
+            index.extend_from_slice(&idx_entry(IDX_PUT, k.0, e.used, k.1, e.loc));
+        }
+        let n = map.len();
+        drop(map);
+        let tmp = self.dir.join("index.tmp");
+        // (In its place by one rename, on the disk before it: a stop of the machine leaves the old one or the new one.)
+        let wrote = std::fs::File::create(&tmp).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&index)?;
+            f.sync_all()
+        });
+        if wrote.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        *lock(&self.index) = None;
+        let moved = std::fs::rename(&tmp, &path).is_ok();
+        if !moved {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        *lock(&self.index) = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        if moved {
+            self.note(format!("the pipeline store: its index written anew in {} ms: {n} entries of {had}", t.elapsed().as_millis()));
+        }
     }
 
     /// Records' data as kept: without a known block when it holds one (a new block is found by
@@ -1498,6 +1542,41 @@ mod tests {
         assert_eq!(s.read_rec(e.loc).unwrap(), enc);
         assert_eq!(std::fs::metadata(dir.join("index.dat")).unwrap().len() as usize, IDX_LEN);
         assert_eq!(s.session, 2);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_index_is_trimmed() {
+        let dir = test_dir("trim");
+        let data = |k: u64| -> Vec<u8> { (0..200u32).map(|i| (i as u8) ^ (k as u8)).collect() };
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        for k in 1..=20u64 {
+            s.append(b'c', k, &data(k), s.session).unwrap();
+        }
+        drop(s);
+        // Uses pile up, in a later session for the first five only.
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        for _ in 0..20 {
+            lock(&s.uses).extend((1..=5u64).map(|k| (b'c', k)));
+            s.flush_uses();
+        }
+        assert_eq!(s.session, 2);
+        drop(s);
+        let len = |d: &PathBuf| std::fs::metadata(d.join("index.dat")).unwrap().len() as usize / IDX_LEN;
+        assert!(len(&dir) >= 120);
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        assert_eq!(len(&dir), 20);
+        // New entries go on after the trimmed ones, and each record reads with its last use.
+        s.append(b'c', 21, &data(21), s.session).unwrap();
+        drop(s);
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        for k in 1..=21u64 {
+            let e = *s.map.read().unwrap().get(&(b'c', k)).unwrap();
+            assert_eq!(s.read_rec(e.loc).unwrap(), data(k));
+            assert_eq!(e.used, if k <= 5 { 2 } else if k == 21 { 3 } else { 1 });
+        }
+        assert!(!dir.join("index.tmp").exists());
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

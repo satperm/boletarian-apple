@@ -258,3 +258,24 @@ void L_11fc960(Ctx *c) {
     if (!(m & (m - 1))) fprintf(stderr, "lifted: a script's error (%u) was thrown and caught, %llu so far\n", (uint32_t)c->rsi, m);
     _longjmp(k->jb, 1);
 }
+
+/* The title's page allocator takes pages off its list of free ones (0x80e7a0: pool, allocator, bytes, alignment -> their
+ * record, the address at +0x60). Pages freed whole stay mapped there, so whoever gets them next commits nothing, and nobody
+ * heard of it. dsport is told, under the allocator's own lock, before the new owner sees them: it gives up the bytes of streamed
+ * textures whose image holds them (`DS_NATIVE_TEX_ONCE`) and puts memory behind such pages again here. */
+void ds_taken(uint64_t at, uint64_t n); /* rt_arm64.c */
+void L_80e7a0_lifted(Ctx *c);
+void L_80e7a0(Ctx *c) {
+    uint64_t n = c->rdx;
+    L_80e7a0_lifted(c);
+    if (c->rax) ds_taken(*(const uint64_t *)(uintptr_t)(c->rax + 0x60), n);
+}
+/* And it frees them (0x80f550: a record, its address at +0x60, its bytes at +0x58, those mapped of them at +0x50): mapped whole
+ * they stay so, on the list. dsport is told before they are on it. */
+void ds_freed(uint64_t at, uint64_t n); /* rt_arm64.c */
+void L_80f550_lifted(Ctx *c);
+void L_80f550(Ctx *c) {
+    const uint64_t *r = (const uint64_t *)(uintptr_t)c->rdi;
+    if (r[10] && r[10] == r[11]) ds_freed(r[12], r[11]);
+    L_80f550_lifted(c);
+}

@@ -9,6 +9,10 @@ rename d2efb0
 # a script's error thrown and caught: the lifted code cannot jump back over its callers (3-3's Old Monk, 2026-12-31)
 rename 11fc960
 rename 11fc990
+# the page allocator hands out pages freed and still mapped: dsport is told (it may have lent their memory to others, 2027-01-01)
+rename 80e7a0
+# and frees them
+rename 80f550
 # the title's think lists: whether a think is in its list is read before the lock and not again under it, so two threads that take
 # one think off unlink it twice, the second time with old neighbours (a jump to 0 at a level load). Read again under the lock.
 skip Lb129e0 0 Lb12b05 & 1u)

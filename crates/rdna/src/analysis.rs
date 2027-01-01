@@ -136,6 +136,19 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Gives back the room its tables grew past their contents: a program's plan is kept for the session.
+    pub fn trim(&mut self) {
+        self.resources.shrink_to_fit();
+        self.inst_res.shrink_to_fit();
+        self.loads.shrink_to_fit();
+        self.inst_load.shrink_to_fit();
+        self.errors.shrink_to_fit();
+        self.table_loads.shrink_to_fit();
+        self.blocks.shrink_to_fit();
+        self.load_data.shrink_to_fit();
+        self.chain_ids.shrink_to_fit();
+    }
+
     /// Numbers the pointer chains of the loads and resources (`chain_ids`).
     fn number_chains(&mut self) {
         let mut ids: HashMap<Ptr, u32> = HashMap::default();

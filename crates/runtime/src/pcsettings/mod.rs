@@ -857,6 +857,29 @@ fn extends(guest: &str) -> bool {
     guest == START_MENU || guest == FRONT_END || guest == HUD || guest == GLOBAL || ICON_FILES.contains(&guest) || (guest.starts_with(TEXT_DIR) && guest.ends_with(".ctxt")) || prompts::serves(guest) || (ui_file(guest) && wide_factor().is_some())
 }
 
+/// The button pictures (some 350 files, 30 MiB) are read once, as the title starts: dropped half a minute after the last was
+/// asked for, and drawn again should it ask again. `DS_GLYPHS_KEPT=1`: kept.
+fn glyph_asked() {
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEPT.get_or_init(|| std::env::var("DS_GLYPHS_KEPT").ok().as_deref() == Some("1")) || LAST.lock().replace(Instant::now()).is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("glyphs".into()).spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let mut l = LAST.lock();
+        if l.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            continue;
+        }
+        *l = None;
+        drop(l);
+        let gone: Vec<_> = GENERATED.lock().as_mut().map(|m| m.extract_if(|k, _| prompts::serves(k)).collect()).unwrap_or_default();
+        crate::info!("prompts: {} button pictures dropped, {} KiB", gone.len(), gone.iter().filter_map(|g| g.1.as_ref()).map(|d| d.len()).sum::<usize>() >> 10);
+        return;
+    });
+}
+
 static GENERATED: Mutex<Option<HashMap<String, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
 
 /// The content the port serves for a game file it extends, built from the game's own file the
@@ -865,6 +888,9 @@ static GENERATED: Mutex<Option<HashMap<String, Option<Arc<Vec<u8>>>>>> = Mutex::
 pub fn generated(guest: &str) -> Option<Arc<Vec<u8>>> {
     if !extends(guest) || !enabled() {
         return None;
+    }
+    if prompts::serves(guest) {
+        glyph_asked();
     }
     if let Some(v) = GENERATED.lock().as_ref().and_then(|m| m.get(guest).cloned()) {
         return v;

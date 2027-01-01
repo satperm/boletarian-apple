@@ -27,7 +27,7 @@ const ALONE_WHO: usize = 7;
 static ENDED: AtomicU64 = AtomicU64::new(0);
 /// The pages main's takes reported since the walk last looked at them: a bit a page of
 /// [`BASE`, `END`).
-static BITS: OnceLock<Vec<AtomicU64>> = OnceLock::new();
+static BITS: OnceLock<&'static [AtomicU64]> = OnceLock::new();
 static BASE: AtomicU64 = AtomicU64::new(0);
 static END: AtomicU64 = AtomicU64::new(0);
 /// The pages of the executor's span (`exec::SPAN_BASE`..`SPAN_END`) all zeros since their commit
@@ -69,7 +69,7 @@ pub const ZC_FOREIGN: usize = 8;
 /// of the executor, and a later command's look took marks the snapshot still needed (its pages
 /// left as the walk had read them although the CPU had written them since).
 const EPOCHS: u64 = 4;
-static RECENT: OnceLock<Vec<Vec<AtomicU64>>> = OnceLock::new();
+static RECENT: OnceLock<Vec<&'static [AtomicU64]>> = OnceLock::new();
 /// Each `RECENT` record's words a look set (from zero), for `new_epoch` to clear only those
 /// (`exec::lean_walk`: clearing the whole 3 MiB record every flip was ~2.9% of the walk's
 /// thread, the stage that sets the pace, pf13 -174559).
@@ -141,9 +141,9 @@ pub fn races() -> [u64; 3] {
 pub fn enable(base: u64, end: u64) {
     let words = (((end - base) >> 12) as usize).div_ceil(64);
     if super::exec::alone() {
-        let _ = RECENT.set((0..EPOCHS).map(|_| (0..words).map(|_| AtomicU64::new(0)).collect()).collect());
+        let _ = RECENT.set((0..EPOCHS).map(|_| ::native::exec::zeros(words as usize)).collect());
     }
-    if BITS.set((0..words).map(|_| AtomicU64::new(0)).collect()).is_ok() {
+    if BITS.set(::native::exec::zeros(words as usize)).is_ok() {
         BASE.store(base, Ordering::Relaxed);
         END.store(end, Ordering::Relaxed);
         ON.store(true, Ordering::SeqCst);
@@ -178,7 +178,7 @@ pub fn new_epoch(f: u64) {
                 }
             }
         } else {
-            for w in &r[slot] {
+            for w in r[slot].iter() {
                 w.store(0, Ordering::Relaxed);
             }
         }

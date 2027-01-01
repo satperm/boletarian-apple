@@ -2178,7 +2178,11 @@ pub fn aliased(a: u64, n: u64) -> bool {
             let has = has || vkmtl::alias_has(g);
             if !has || split {
                 ALIAS_OWN[w].fetch_or(bit, Relaxed);
-                OWN_BLOCKS.fetch_add(1, Relaxed);
+                // (None is known to be right in the title's window since 2026-12-23: said, as it cost a day to find.)
+                if OWN_BLOCKS.fetch_add(1, Relaxed) < 20 && !split {
+                    #[cfg(target_os = "macos")]
+                    vkmtl::say(&format!("vkmtl: the block {g:#x} gets a mirror of its own: committed, and not from the shared heaps"));
+                }
                 #[cfg(target_os = "macos")]
                 vkmtl::alias_off(g);
             }
@@ -2279,12 +2283,112 @@ pub fn warm_guest(_g: u64, _n: u64) {
     vkmtl::alias_warm(_g, _n);
 }
 
+/// The commits so far of the 64 KiB block of the title's memory at `g`, when it can be given up (`guest_drop`); else 0.
+pub fn guest_seq(_g: u64) -> u32 {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_seq(_g);
+    #[cfg(not(target_os = "macos"))]
+    0
+}
+
+/// What the title's shared heaps hold, MiB (diagnosis): with memory, blocks in use, pages of these there, places of nobody, pages
+/// of these there, 0.
+pub fn guest_holes() -> [u32; 6] {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_holes();
+    #[cfg(not(target_os = "macos"))]
+    [0; 6]
+}
+
+/// The block at `g` (diagnosis): live pages (4 bits), given up (4 bits), has a place (bit 8), its heap's blocks (from bit 16).
+pub fn guest_look(_g: u64) -> u32 {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_look(_g);
+    #[cfg(not(target_os = "macos"))]
+    0
+}
+
+/// The block at `g` (diagnosis): its commits so far, ms since the title let it go, ms since we lent it, `guest_look`.
+pub fn guest_story(_g: u64) -> [u64; 4] {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_times(_g);
+    #[cfg(not(target_os = "macos"))]
+    [0; 4]
+}
+
+/// Blocks of the title's memory whose bytes only an image needs now, given up (`vkm_alias_drop`): how many were.
+pub fn guest_drop(_b: &[(u64, u32)], _trap: bool) -> u32 {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_drop(_b, _trap);
+    #[cfg(not(target_os = "macos"))]
+    0
+}
+
+/// The title hands [a, a + n) to a new owner without a commit: memory again behind what was given up there. The blocks.
+pub fn guest_taken(_a: u64, _n: u64) -> u32 {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_taken(_a, _n);
+    #[cfg(not(target_os = "macos"))]
+    0
+}
+
+/// Whether bytes of the title's [g, g + n) were given up, and are not the title's anew.
+pub fn guest_given(_g: u64, _n: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_given(_g, _n);
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Blocks given up now, so far, and those of them the GPU's mirror asked for; heaps without memory now, and how often one lost
+/// it and got it back.
+pub fn guest_gave() -> [u64; 8] {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_gave();
+    #[cfg(not(target_os = "macos"))]
+    [0; 8]
+}
+
+/// Whether the title's bytes at [g, g + n) are not all there: given up (`guest_drop`), or on its list of free pages without memory.
+pub fn guest_blank(_g: u64, _n: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_blank(_g, _n);
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// The title freed [a, a + n), pages that stay mapped on its list: no one's until handed out again (`guest_taken`).
+pub fn guest_freed(_a: u64, _n: u64, _flips: u64) {
+    #[cfg(target_os = "macos")]
+    vkmtl::alias_freed(_a, _n, _flips);
+}
+/// Blocks given up or free that hold bytes nobody told of (diagnosis, `vkm_alias_silent`).
+pub fn guest_silent() -> u32 {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_silent();
+    #[cfg(not(target_os = "macos"))]
+    0
+}
+/// The memory of such pages given back, those freed a while ago (`_trap`: and their addresses closed, diagnosis).
+pub fn guest_rest(_trap: bool, _flips: u64) {
+    #[cfg(target_os = "macos")]
+    vkmtl::alias_rest(_trap, _flips);
+}
+
 /// What the title's shared memory holds (`vkmtl::alias_census`).
 pub fn alias_census() -> [[u32; 5]; 3] {
     #[cfg(target_os = "macos")]
     return vkmtl::alias_census();
     #[cfg(not(target_os = "macos"))]
     [[0; 5]; 3]
+}
+
+/// The title's committed memory by its allocators (`vkmtl::alias_census_who`).
+pub fn alias_census_who(_who: extern "C" fn(u64) -> u8) -> Vec<[u64; 6]> {
+    #[cfg(target_os = "macos")]
+    return vkmtl::alias_census_who(_who);
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
 }
 
 /// The title's committed memory by address pieces (`vkmtl::alias_pieces`).
@@ -3527,6 +3631,12 @@ impl Gpu {
     /// of the live census (`buf_note`, whose unmapped buffers are video memory's): what the GPU
     /// copies an image's content into and back from (`Exec::page_out`), freed by the executor.
     #[track_caller]
+    /// Memory no work names for now (`on` false): its pages the system's to pack or swap out, until asked back (macOS alone).
+    pub fn memory_resident(&self, _mem: vk::DeviceMemory, _on: bool) {
+        #[cfg(target_os = "macos")]
+        vkmtl::memory_resident(vk::Handle::as_raw(self.device.handle()), vk::Handle::as_raw(_mem), _on);
+    }
+
     pub fn buffer_system(&self, size: u64) -> Result<Buffer, String> {
         let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let b = self.buffer_avoiding(size, hv, vk::MemoryPropertyFlags::DEVICE_LOCAL, false, vk::BufferUsageFlags::empty())?;

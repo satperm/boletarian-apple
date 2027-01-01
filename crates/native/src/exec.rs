@@ -143,6 +143,44 @@ fn import_census(copies: &[(vk::Buffer, u64, u64, u64)]) {
     }
 }
 
+/// Integers that can start as zero bytes (`zeros`).
+pub trait Zero {}
+impl Zero for std::sync::atomic::AtomicU8 {}
+impl Zero for std::sync::atomic::AtomicU32 {}
+impl Zero for std::sync::atomic::AtomicU64 {}
+/// `n` zeros, for good, in memory the system hands out zeroed page by page as it is touched: a table over the whole guest
+/// span costs what is used of it. (From the system itself: mimalloc writes the zeros where it used the place before, and the
+/// import skip's two tables, 220 MiB, were all in memory so, 2027-01-01. `DS_NATIVE_ZEROS=0`: from the heap, as before.)
+pub fn zeros<T: Zero>(n: usize) -> &'static [T] {
+    if n == 0 {
+        return &[];
+    }
+    let layout = std::alloc::Layout::array::<T>(n).expect("a table's size");
+    #[cfg(unix)]
+    if layout.size() >= 1 << 20 && std::env::var("DS_NATIVE_ZEROS").ok().as_deref() != Some("0") {
+        unsafe extern "C" {
+            fn mmap(at: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+        }
+        // (Asked for beside the heap's own memory, past the guest's span. MAP_PRIVATE and MAP_ANON.)
+        let anon = if cfg!(target_os = "macos") { 0x1000 } else { 0x20 };
+        // SAFETY: a new private mapping, never unmapped; zero bytes are a value of `T` (`Zero`).
+        unsafe {
+            let p = mmap(0x800_0000_0000usize as *mut _, layout.size(), 1 | 2, 2 | anon, -1, 0);
+            if p as isize != -1 {
+                return std::slice::from_raw_parts(p as *const T, n);
+            }
+        }
+    }
+    // SAFETY: a nonzero layout of `n` `T`, for which zero bytes are a value (`Zero`); never freed.
+    unsafe {
+        let p = std::alloc::alloc_zeroed(layout) as *const T;
+        if p.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        std::slice::from_raw_parts(p, n)
+    }
+}
+
 /// `DS_NATIVE_IMPORT_SKIP` (default on macOS, `0` off): `copy_imports` leaves out the whole pages whose bytes hash as
 /// at their last copy into the mirror (macOS has no write watch: each take copies its windows
 /// whole, ~1.25 GB a flip, 98.6% of it unchanged). The pages are hashed on
@@ -180,11 +218,7 @@ pub mod import_skip {
         }
         TABLE.get_or_init(|| {
             let n = (size / 4096) as usize;
-            let layout = std::alloc::Layout::array::<u64>(n).unwrap();
-            // SAFETY: a nonzero layout; zeroed u64s are valid AtomicU64s.
-            let h = unsafe { std::alloc::alloc_zeroed(layout) } as *const AtomicU64;
-            assert!(!h.is_null(), "import skip: the hash table's {n} pages");
-            Table { base, n, h }
+            Table { base, n, h: crate::exec::zeros::<AtomicU64>(n).as_ptr() }
         });
         if let Some(t) = TABLE.get() {
             guard_init(t);
@@ -226,17 +260,17 @@ pub mod import_skip {
 
     struct Guard {
         /// Hashings in a row a guest page was found unchanged (saturating).
-        same: Vec<std::sync::atomic::AtomicU8>,
+        same: &'static [std::sync::atomic::AtomicU8],
         /// A bit a host page: guarded (read-only through us).
-        bits: Vec<AtomicU64>,
+        bits: &'static [AtomicU64],
         /// A bit a host page: guarded at some time since its last mapping change (a fault there
         /// with its bit already clear raced another thread's on the same page: made writable,
         /// as that one did, and retried).
-        ever: Vec<AtomicU64>,
+        ever: &'static [AtomicU64],
         /// Faults a host page took after being guarded (saturating at 5): its next guard waits
         /// `GUARD_AFTER << strikes` unchanged hashings, so pages the title rewrites every few
         /// frames stop costing a fault (~4 us on the title's thread) each time.
-        strikes: Vec<std::sync::atomic::AtomicU8>,
+        strikes: &'static [std::sync::atomic::AtomicU8],
     }
     /// The unchanged hashings host page `k` needs before its guard (`Guard::strikes`).
     fn need(g: &Guard, k: usize) -> u8 {
@@ -256,10 +290,10 @@ pub mod import_skip {
             return;
         }
         GUARD.get_or_init(|| Guard {
-            same: (0..t.n).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
-            bits: (0..(t.n / 4).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            ever: (0..(t.n / 4).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            strikes: (0..t.n.div_ceil(4)).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+            same: crate::exec::zeros(t.n as usize),
+            bits: crate::exec::zeros(((t.n / 4).div_ceil(64)) as usize),
+            ever: crate::exec::zeros(((t.n / 4).div_ceil(64)) as usize),
+            strikes: crate::exec::zeros(t.n.div_ceil(4) as usize),
         });
     }
 

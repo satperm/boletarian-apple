@@ -219,6 +219,16 @@ void ds_copied(uint64_t at, uint64_t n) {
     uint64_t r[2] = {at, n};
     if (H.hook) H.hook(r, 0x7fff0001u);
 }
+/* The title's page allocator handed out [at, at + n), pages it had mapped before (native_libc.c). The same way. */
+void ds_taken(uint64_t at, uint64_t n) {
+    uint64_t r[2] = {at, n};
+    if (H.hook) H.hook(r, 0x7fff0002u);
+}
+/* It is about to free them. */
+void ds_freed(uint64_t at, uint64_t n) {
+    uint64_t r[2] = {at, n};
+    if (H.hook) H.hook(r, 0x7fff0003u);
+}
 int ds_lifted_init(const DsHost *h, DsLifted *out) {
     if (h->version != DS_ABI) return -1;
     H = *h;

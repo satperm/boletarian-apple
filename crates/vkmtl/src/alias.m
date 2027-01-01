@@ -27,7 +27,7 @@ BOOL vkm_small_mac(void) {
     if (small < 0) {
         const char *v = getenv("VKM_SMALL");
         small = v ? strcmp(v, "0") != 0 : [NSProcessInfo processInfo].physicalMemory < 32ull << 30;
-        if (small) vkm_log("vkmtl: a Mac with little memory: shared heaps of %d MiB", SMALL_HEAP_MB);
+        if (small) vkm_log("vkmtl: a Mac with little memory");
     }
     return small;
 }
@@ -38,6 +38,16 @@ static uint32_t *slot_of;     // a block's place: heap * hb + block in it + 1; 0
 static uint8_t *live;         // a bit a host page of each block: committed now
 static uint8_t *off;          // blocks the mirror keeps memory of its own for
 static uint8_t *asked;        // blocks the mirror bound before the title committed them
+static uint8_t *gave;         // a bit a host page of each block: committed, but its bytes given up by us (`vkm_alias_drop`)
+static uint32_t *come_n;      // commits of each block so far (from 1)
+static uint64_t n_gave;       // blocks given up now
+static uint8_t *idle;         // the same of blocks on the title's list of free pages, without memory (`vkm_alias_freed`)
+static uint64_t n_idle;
+static _Atomic uint64_t n_idle_all;
+static _Atomic uint64_t n_gave_all, n_gave_asked; // so far; such blocks the mirror asked for
+static uint8_t *is_bare;      // heaps without memory (`home_let`)
+#define HEAPS_MAX (1u << 20)
+static char **heap_at;        // by heap: where its bytes are (room for all once: read without the lock)
 static NSMutableArray<id<MTLHeap>> *heaps;
 static NSMutableArray<id<MTLBuffer>> *views;
 static NSMutableIndexSet *in_set; // the heaps the residency set has
@@ -115,10 +125,10 @@ void (*vkm_page_who_block)(uint64_t g, uint32_t pages, uint32_t is_mapped); // (
 static void count_in(uint32_t h) {
     static int on = -1;
     if (on < 0) { const char *v = getenv("DS_PAGE_WHO"); on = v && strcmp(v, "0"); }
-    if (!on || h >= views.count) return;
+    if (!on || h >= views.count || is_bare[h]) return;
     int d[256 * 4];
     mach_vm_size_t n = MIN(hb * 4, 1024);
-    if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)views[h].contents, n * HPAGE, (mach_vm_address_t)d, &n)) return;
+    if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)heap_at[h], n * HPAGE, (mach_vm_address_t)d, &n)) return;
     uint32_t out = 0;
     for (uint64_t i = 0; i < n; i++) out += !(d[i] & VM_PAGE_QUERY_PAGE_PRESENT) && (d[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT);
     who[0]++, who[1] += out;
@@ -153,7 +163,9 @@ uint32_t vkm_alias_warm(double *ms, uint32_t *pages) {
     os_unfair_lock_lock(&lock);
     uint32_t n = warm_n;
     char **at = n ? malloc(n * sizeof *at) : NULL;
-    for (uint32_t i = 0; i < n; i++) at[i] = views[warm[i]].contents;
+    uint32_t m_ = 0;
+    for (uint32_t i = 0; i < n; i++) if (!is_bare[warm[i]]) at[m_++] = heap_at[warm[i]];
+    n = m_;
     warm_n = 0;
     os_unfair_lock_unlock(&lock);
     if (!n) return 0;
@@ -320,18 +332,56 @@ static BOOL ahead_on(void) {
 // compressor nothing had asked for. Now the blocks of one piece lie in one heap, each at its own place in it (`home_of`);
 // one given back is zeroed there and stays the piece's, and a heap with none of its blocks left goes to another piece.
 // So a commit's blocks are neighbours in the heap too, and take one mapping, not one each.
-// Only on a Mac with little memory (`vkm_small_mac`): the holes of the pieces stay in their heaps, zeroed but counted as ours,
-// and with heaps of 4 MiB the benchmark's 17 places took 26.3 GB, not 21.6, with the same frame times (2026-12-29).
-// `VKM_ALIAS_HOME=0`: any place for any block, as before 2026-12-29; `=1`: by addresses on any Mac.
+// Until 2027-01-01 only on a Mac with little memory: the holes of the pieces stay in their heaps, zeroed but counted as ours, and
+// with heaps of 4 MiB the benchmark's 17 places took 26.3 GB, not 21.6, with the same frame times (2026-12-29). Now heaps of 1 MiB
+// that go when none of their blocks is left (`home_let`): 19.7 -> 19.5 GiB standing at 1-3 on 36 GB, and 17.5 with the title's
+// streamed textures held once and its free pages given back (`vkm_alias_drop`, `vkm_alias_freed`), 22.4 ms a frame all the same.
+// `VKM_ALIAS_HOME=0`: any place for any block, in heaps of 4 MiB.
 static uint32_t *home_of;   // a piece's heap + 1
 static uint32_t *last_home; // by heap: the piece it was before this one + 1 (for `from`)
 static uint16_t *held_in;   // by heap: blocks that have their place there
 static uint32_t *free_heap; // heaps of no piece
 static uint32_t held_cap, n_free_heap;
+// Heaps of no piece past the first `FREE_KEPT` lose their memory `FREE_S` after their last block went: nobody's zeroes counted
+// as ours and, on a Mac with little memory, went through the compressor. Made anew when a piece wants one.
+// `VKM_ALIAS_LET=0`: kept, as before 2027-01-01.
+static uint32_t *bare_heap, n_bare; // heaps without memory
+static float *free_at;
+static uint64_t n_let, n_back;
+#define FREE_KEPT 64
+#define FREE_S 2.0
+static BOOL heap_back(uint32_t h);
+static BOOL let_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("VKM_ALIAS_LET"); on = !(v && !strcmp(v, "0")); }
+    return on;
+}
+// The heap longest free gives its memory back. NO: none is due. (On the zeroing thread.)
+static uint32_t *due_heap, n_due; // heaps of no piece whose bytes nobody zeroed: theirs to give back at once
+static BOOL home_let(void) {
+    if (!let_on()) return NO;
+    id<MTLHeap> h_ = nil;
+    id<MTLBuffer> v_ = nil;
+    os_unfair_lock_lock(&lock);
+    uint32_t h = 0, at = 0;
+    while (at < n_due && [in_set containsIndex:due_heap[at]]) at++;
+    BOOL now = at < n_due, due = now;
+    if (now) h = due_heap[at];
+    else if (n_free_heap > FREE_KEPT) h = free_heap[0], due = now_s() - start_s - free_at[h] >= FREE_S && ![in_set containsIndex:h];
+    if (due) {
+        if (now) memmove(due_heap + at, due_heap + at + 1, (--n_due - at) * sizeof *due_heap);
+        else memmove(free_heap, free_heap + 1, --n_free_heap * sizeof *free_heap);
+        h_ = heaps[h], v_ = views[h];
+        heaps[h] = (id)NSNull.null, views[h] = (id)NSNull.null, heap_at[h] = NULL;
+        is_bare[h] = 1, bare_heap[n_bare++] = h, n_let++;
+    }
+    os_unfair_lock_unlock(&lock);
+    return due; // (the heap goes here, outside the lock)
+}
 static _Atomic uint32_t busy; // the place the zeroing thread is at (it holds no lock then)
 static BOOL home_on(void) {
     static int on = -1;
-    if (on < 0) { const char *v = getenv("VKM_ALIAS_HOME"); on = (v ? strcmp(v, "0") != 0 : vkm_small_mac()) && ahead_on() && reuse_on() && lazy_on(); }
+    if (on < 0) { const char *v = getenv("VKM_ALIAS_HOME"); on = !(v && !strcmp(v, "0")) && ahead_on() && reuse_on() && lazy_on(); }
     return on;
 }
 static BOOL add_heap(void);
@@ -339,7 +389,10 @@ static BOOL add_heap(void);
 static uint32_t home_place(uint64_t b, uint32_t *was, BOOL *clean) {
     uint64_t w = b / hb;
     if (!home_of[w]) {
-        if (n_free_heap) home_of[w] = free_heap[--n_free_heap] + 1;
+        // (One without memory first: 5 us to make anew, and only what the title touches of it counts as ours. One zeroed is there
+        // whole, for a piece that may want one block of it.)
+        if (n_bare && heap_back(bare_heap[n_bare - 1])) home_of[w] = bare_heap[--n_bare] + 1, n_back++;
+        else if (n_free_heap) home_of[w] = free_heap[--n_free_heap] + 1;
         else if (add_heap()) home_of[w] = (uint32_t)heaps.count;
         else return 0;
     }
@@ -364,7 +417,14 @@ static BOOL home_clean(void) {
     os_unfair_lock_lock(&lock);
     uint32_t was = 0, s = take_dead(&was);
     uint8_t dirty = s ? used[s - 1] : 0;
-    busy = s;
+    // (A heap none of whose blocks is anyone's any more goes as it is, not zeroed first.)
+    if (s && let_on()) {
+        uint64_t b = (was - 1) / hb * hb;
+        uint32_t i = 0;
+        while (i < hb && !live[b + i]) i++;
+        if (i == hb) dirty = 0;
+    }
+    busy = dirty ? s : 0;
     os_unfair_lock_unlock(&lock);
     if (!s) return NO;
     char *p = block_ptr(s);
@@ -375,12 +435,18 @@ static BOOL home_clean(void) {
         i = e + 1;
     }
     os_unfair_lock_lock(&lock);
-    used[s - 1] = 0;
+    if (dirty) used[s - 1] = 0;
     busy = 0;
     n_ahead++;
     uint32_t h = (s - 1) / hb;
     uint64_t w = (was - 1) / hb;
-    if (!--held_in[h] && home_of[w] == h + 1) home_of[w] = 0, last_home[h] = (uint32_t)w + 1, free_heap[n_free_heap++] = h;
+    if (!--held_in[h] && home_of[w] == h + 1) {
+        home_of[w] = 0, last_home[h] = (uint32_t)w + 1;
+        uint32_t i = 0;
+        while (i < hb && !used[h * hb + i]) i++;
+        if (i < hb) due_heap[n_due++] = h;
+        else free_at[h] = now_s() - start_s, free_heap[n_free_heap++] = h;
+    }
     os_unfair_lock_unlock(&lock);
     return YES;
 }
@@ -393,6 +459,7 @@ static void *zero_ahead(void *x) {
         VKM_POOL
         if (home_clean()) continue;
         let_go();
+        for (int i = 0; i < 64 && home_let(); i++) {}
         usleep(50000);
     }
     for (;;) {
@@ -429,6 +496,9 @@ void vkm_alias_window(uint64_t lo, uint64_t hi, uint64_t base) {
     mirror_base = base;
     asked = calloc((hi - lo) / BLOCK, 1);
     off = calloc((hi - lo) / BLOCK, 1);
+    gave = calloc((hi - lo) / BLOCK, 1);
+    idle = calloc((hi - lo) / BLOCK, 1);
+    come_n = calloc((hi - lo) / BLOCK, sizeof *come_n);
     slot_of = calloc((hi - lo) / BLOCK, sizeof *slot_of);
     live = calloc((hi - lo) / BLOCK, 1);
     dying = calloc((hi - lo) / BLOCK, 1);
@@ -441,7 +511,7 @@ void vkm_alias_window(uint64_t lo, uint64_t hi, uint64_t base) {
     home_of = calloc((hi - lo) / BLOCK, sizeof *home_of);
     late_heaps = [NSMutableArray new];
     heaps = [NSMutableArray new], views = [NSMutableArray new], in_set = [NSMutableIndexSet new], leaving = [NSMutableIndexSet new];
-    if (vkm_small_mac()) hb = 16 * SMALL_HEAP_MB;
+    if (home_on()) hb = 16 * SMALL_HEAP_MB;
     const char *mb = getenv("VKM_ALIAS_HEAP_MB");
     if (mb && atoi(mb) > 0) hb = (uint32_t)MIN(atoi(mb), 1024) * 16;
     start_s = now_s();
@@ -467,7 +537,9 @@ static BOOL lazy_on(void) {
     return on;
 }
 
-static char *block_ptr(uint32_t s) { return (char *)views[(s - 1) / hb].contents + (uint64_t)((s - 1) % hb) * BLOCK; }
+// (By a table, not by the view: asking an object of Metal's leaves a reference to it in the thread's pool, and a thread
+// without one, the textures' fill, kept 490 of 512 heaps let go in memory, 2027-01-01.)
+static char *block_ptr(uint32_t s) { return heap_at[(s - 1) / hb] + (uint64_t)((s - 1) % hb) * BLOCK; }
 
 // What commits cost, by step (ns): the lock, places and heaps, the mirror's tiles, zeroes, the mapping; and blocks, runs
 // mapped, bytes zeroed. A burst of 8 ms or more inside 50 ms goes to the log, the first 200 (a long frame's cause: the
@@ -489,8 +561,8 @@ static void burst_end(uint64_t now) { // (under the lock)
     burst_from = now;
 }
 
-// One heap more, none of its places given. (Under the lock.)
-static BOOL add_heap(void) {
+// A heap and the buffer over it. (Under the lock.)
+static id<MTLBuffer> heap_new(id<MTLHeap> __strong *out) {
     static id<MTLDevice> dev;
     if (!dev) dev = MTLCreateSystemDefaultDevice();
     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
@@ -499,9 +571,35 @@ static BOOL add_heap(void) {
     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     hd.size = hb * BLOCK;
     hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
-    id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
-    id<MTLBuffer> v = [h newBufferWithLength:hb * BLOCK options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked offset:0];
+    *out = [dev newHeapWithDescriptor:hd];
+    return [*out newBufferWithLength:hb * BLOCK options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked offset:0];
+}
+// Heap `h`'s pages told: those there already are not new ones, not taken for zero. (None were met.)
+static void heap_look(uint32_t h) {
+    char *in = malloc(hb * BLOCK / HPAGE);
+    int no = mincore(heap_at[h], hb * BLOCK, in);
+    memset(used + h * hb, 0, hb);
+    for (uint32_t i = 0; i < hb * BLOCK / HPAGE; i++)
+        if (no || (in[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) used[h * hb + i / 4] |= 1 << i % 4;
+    free(in);
+}
+// Heap `h`, its memory given back before (`home_let`), made again. NO: Metal has none to give. (Under the lock.)
+static BOOL heap_back(uint32_t h) {
+    id<MTLHeap> n;
+    id<MTLBuffer> v = heap_new(&n);
     if (!v) return NO;
+    heaps[h] = n, views[h] = v, is_bare[h] = 0, heap_at[h] = v.contents;
+    heap_look(h);
+    return YES;
+}
+
+// One heap more, none of its places given. (Under the lock.)
+static BOOL add_heap(void) {
+    id<MTLHeap> h;
+    id<MTLBuffer> v = heap_new(&h);
+    if (!v || heaps.count >= HEAPS_MAX) return NO;
+    if (!heap_at) heap_at = calloc(HEAPS_MAX, sizeof *heap_at);
+    heap_at[heaps.count] = v.contents;
     [heaps addObject:h], [views addObject:v];
     if (heaps.count * hb > used_cap) {
         used = realloc(used, 2 * heaps.count * hb);
@@ -511,15 +609,12 @@ static BOOL add_heap(void) {
     if (heaps.count > held_cap) {
         uint32_t n = MAX(2 * held_cap, 1024);
         held_in = realloc(held_in, n * sizeof *held_in), last_home = realloc(last_home, n * sizeof *last_home), free_heap = realloc(free_heap, n * sizeof *free_heap);
+        bare_heap = realloc(bare_heap, n * sizeof *bare_heap), due_heap = realloc(due_heap, n * sizeof *due_heap), is_bare = realloc(is_bare, n), free_at = realloc(free_at, n * sizeof *free_at);
         memset(held_in + held_cap, 0, (n - held_cap) * sizeof *held_in), memset(last_home + held_cap, 0, (n - held_cap) * sizeof *last_home);
+        memset(is_bare + held_cap, 0, n - held_cap);
         held_cap = n;
     }
-    // (Pages there already are not new ones: not taken for zero. None were met.)
-    char *in = malloc(hb * BLOCK / HPAGE);
-    int no = mincore(v.contents, hb * BLOCK, in);
-    for (uint32_t i = 0; i < hb * BLOCK / HPAGE; i++)
-        if (no || (in[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) used[(heaps.count - 1) * hb + i / 4] |= 1 << i % 4;
-    free(in);
+    heap_look((uint32_t)heaps.count - 1);
     return YES;
 }
 
@@ -552,6 +647,14 @@ void vkm_alias_warm_guest(uint64_t g, uint64_t n) {
         });
         free(at);
     });
+}
+
+// A given-up page is the title's again, or no more. (Under the lock.)
+static void ungive(uint64_t b, uint8_t pages) {
+    if (idle[b] & pages && !(idle[b] &= ~pages)) n_idle--;
+    if (!(gave[b] & pages)) return;
+    gave[b] &= ~pages;
+    if (!gave[b]) n_gave--;
 }
 
 // [a, a + n) committed by the title: its host pages in the window mapped from the heaps, zeroed
@@ -618,6 +721,7 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
             }
             STEP(C_TILE);
             if (!live[b]) n_live++, come_at[b] = now_s() - start_s;
+            come_n[b]++;
             char *src = block_ptr(slot_of[b]);
             // (Runs of pages not committed yet; pages committed already keep their bytes.)
             while (p < end) {
@@ -625,6 +729,7 @@ uint64_t vkm_alias_commit(uint64_t a, uint64_t n) {
                 if (live[b] >> k & 1) { p += HPAGE; continue; }
                 uint64_t e = p;
                 while (e < end && !(live[b] >> ((e - win_lo) % BLOCK / HPAGE) & 1)) live[b] |= 1 << ((e - win_lo) % BLOCK / HPAGE), e += HPAGE;
+                if (gave[b] | idle[b]) for (uint64_t x = p; x < e; x += HPAGE) ungive(b, 1 << ((x - win_lo) % BLOCK / HPAGE));
                 uint8_t *u = &used[slot_of[b] - 1], want = 0;
                 for (uint64_t x = p; x < e; x += HPAGE) want |= 1 << ((x - win_lo) % BLOCK / HPAGE);
                 if (!(*u & want) && (!mapped[b] || clean) && lazy_on()) n_spared += (e - p) / HPAGE;
@@ -678,6 +783,7 @@ void vkm_alias_binder(VkmDevice *d, id<MTL4CommandQueue> q, id<MTLBuffer> buf) {
 // The mirror unmapped these bytes from `g` on.
 void vkm_alias_unmapped(uint64_t g, uint64_t n) {
     if (!win_hi) return;
+    VKM_POOL
     os_unfair_lock_lock(&lock);
     for (uint64_t p = MAX(g, win_lo); p < MIN(g + n, win_hi); p += BLOCK) {
         uint64_t b = (p - win_lo) / BLOCK;
@@ -697,6 +803,7 @@ void vkm_alias_gone(uint64_t a, uint64_t n) {
     for (uint64_t p = lo; p < hi; p += HPAGE) {
         uint64_t b = (p - win_lo) / BLOCK;
         uint8_t was = live[b];
+        if (gave[b] | idle[b]) ungive(b, 1 << ((p - win_lo) % BLOCK / HPAGE));
         live[b] &= ~(1 << ((p - win_lo) % BLOCK / HPAGE));
         if (!was || live[b]) continue;
         n_live--;
@@ -709,11 +816,219 @@ void vkm_alias_gone(uint64_t a, uint64_t n) {
     os_unfair_lock_unlock(&lock);
 }
 
-// Whether every host page of the block at `g` that is there comes from the heaps: the block has a place.
+// The commits so far of the block at `g` when all of it is committed and lies in our heaps; 0: it is not to be given up.
+uint32_t vkm_alias_seq(uint64_t g) {
+    if (!win_hi || g < win_lo || g >= win_hi) return 0;
+    uint64_t b = (g - win_lo) / BLOCK;
+    return slot_of[b] && !off[b] && live[b] == (1 << BLOCK / HPAGE) - 1 ? come_n[b] : 0;
+}
+
+// The block at `g` (diagnosis): its live pages (4 bits), those given up (4 bits), whether it has a place (bit 8), and the blocks
+// its heap holds (from bit 16).
+uint32_t vkm_alias_look(uint64_t g) {
+    if (!win_hi || g < win_lo || g >= win_hi) return 0;
+    uint64_t b = (g - win_lo) / BLOCK;
+    uint32_t s = slot_of[b], h = s ? (s - 1) / hb : 0;
+    return live[b] | (uint32_t)gave[b] << 4 | (s ? 1u << 8 | (uint32_t)(held_in && h < held_cap ? held_in[h] : 0) << 16 : 0);
+}
+
+static float *lent_at; // by block: when `lend` took it last (s since the start; 0: never)
+void vkm_alias_times(uint64_t g, uint64_t out[4]) {
+    memset(out, 0, 4 * sizeof *out);
+    if (!win_hi || g < win_lo || g >= win_hi) return;
+    uint64_t b = (g - win_lo) / BLOCK;
+    out[0] = come_n[b], out[1] = gone_at[b] ? (uint64_t)((now_s() - gone_at[b]) * 1e3) : 0;
+    out[2] = lent_at && lent_at[b] ? (uint64_t)((now_s() - start_s - lent_at[b]) * 1e3) : 0, out[3] = vkm_alias_look(g);
+}
+
+// `n` blocks from `g`: other pages at their addresses, zeroes (closed: `trap`), their places lent as if the title had given them
+// back. `as`: whose they are now, `gave` or `idle`. (Under the lock.)
+static uint32_t lend(uint64_t g, uint32_t n, BOOL trap, uint8_t *as) {
+    void *p = mmap((void *)g, (uint64_t)n * BLOCK, trap ? PROT_NONE : PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t b = (g - win_lo) / BLOCK + i;
+        live[b] = 0, as[b] = (1 << BLOCK / HPAGE) - 1;
+        n_live--;
+        gone_at[b] = now_s();
+        if (!lent_at) lent_at = calloc((win_hi - win_lo) / BLOCK, sizeof *lent_at);
+        lent_at[b] = now_s() - start_s;
+        if (!dying[b]) dying[b] = 1, dead[(dead_head + dead_n++) % dead_cap] = (Dead){(uint32_t)b, now_s()};
+    }
+    return n;
+}
+
+// Pages given up or on the free list whose own addresses hold bytes now: someone wrote there and nobody told us. Their number;
+// each block's story the first time. (Diagnosis, `VKM_ALIAS_WATCH=1`.)
+uint32_t vkm_alias_silent(void) {
+    static uint8_t *said;
+    static uint32_t lines;
+    if (!win_hi) return 0;
+    uint64_t nb = (win_hi - win_lo) / BLOCK;
+    if (!said) said = calloc(nb, 1);
+    uint32_t hit = 0;
+    for (uint64_t b = 0; b < nb; b++) {
+        uint8_t m = gave[b] | idle[b];
+        if (!m) continue;
+        int d[BLOCK / HPAGE];
+        mach_vm_size_t n = BLOCK / HPAGE;
+        uint64_t g = win_lo + b * BLOCK;
+        if (mach_vm_page_range_query(mach_task_self(), g, BLOCK, (mach_vm_address_t)d, &n)) continue;
+        uint8_t w = 0;
+        os_unfair_lock_lock(&lock);
+        m = gave[b] | idle[b];
+        for (uint32_t k = 0; k < BLOCK / HPAGE; k++) {
+            if (!(m >> k & 1) || !(d[k] & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT))) continue;
+            const uint64_t *q = (const uint64_t *)(g + k * HPAGE);
+            uint64_t any = 0;
+            for (uint64_t i = 0; i < HPAGE / 8 && !any; i++) any = q[i];
+            if (any) w |= 1 << k;
+        }
+        uint8_t ga = gave[b], id = idle[b];
+        uint64_t t[4];
+        vkm_alias_times(g, t);
+        os_unfair_lock_unlock(&lock);
+        if (!w) { said[b] = 0; continue; }
+        hit++;
+        if (said[b]) continue;
+        said[b] = 1;
+        if (lines++ < 400) vkm_log("vkmtl: alias: bytes in %#llx, pages %x, %s: commits %llu, lent %llu ms ago, live %x; words %llx %llx", g, w, ga ? "given up" : id ? "the title's free ones" : "?", t[0], t[2], (unsigned)(t[3] & 15), ((uint64_t *)g)[0], ((uint64_t *)g)[1]);
+    }
+    return hit;
+}
+
+// The title's page allocator put [a, a + n) on its list of free pages: still mapped, and nobody's until it hands them out again
+// (`vkm_alias_taken`). What we gave up there nobody needs any more; the rest loses its memory `REST_S` later, unless handed out
+// meanwhile. (The executor is frames behind the title and may read there still.)
+#define REST_S 3.0
+static double rest_s(void) { // (`VKM_ALIAS_REST`: another time, a test's)
+    static double s;
+    if (!s) { const char *v = getenv("VKM_ALIAS_REST"); s = v ? MAX(atof(v), 0.001) : REST_S; }
+    return s;
+}
+// Nor before the executor is `REST_FLIPS` flips on (`flips`, its count): stopped or far behind, it has yet to read what the title
+// thinks done with.
+#define REST_FLIPS 8
+static struct { uint32_t block, seq; uint64_t flips; double at; } *rest;
+static uint32_t rest_cap, rest_head, rest_n;
+void vkm_alias_freed(uint64_t a, uint64_t n, uint64_t flips) {
+    if (!win_hi || a < win_lo || a + n > win_hi) return;
+    os_unfair_lock_lock(&lock);
+    for (uint64_t g = (a + BLOCK - 1) & ~(BLOCK - 1); g + BLOCK <= a + n; g += BLOCK) {
+        uint64_t b = (g - win_lo) / BLOCK;
+        if (gave[b] == (1 << BLOCK / HPAGE) - 1) {
+            gave[b] = 0, n_gave--;
+            idle[b] = (1 << BLOCK / HPAGE) - 1, n_idle++;
+            continue;
+        }
+        if (!vkm_alias_seq(g)) continue;
+        if (rest_n == rest_cap) {
+            uint32_t c = MAX(2 * rest_cap, 4096);
+            typeof(rest) r = malloc(c * sizeof *r);
+            for (uint32_t i = 0; i < rest_n; i++) r[i] = rest[(rest_head + i) % rest_cap];
+            free(rest);
+            rest = r, rest_cap = c, rest_head = 0;
+        }
+        rest[(rest_head + rest_n++) % rest_cap] = (typeof(*rest)){(uint32_t)b, come_n[b], flips, now_s()};
+    }
+    os_unfair_lock_unlock(&lock);
+}
+// Those due. (On the thread that gives up textures' bytes.)
+void vkm_alias_rest(BOOL trap, uint64_t flips) {
+    for (;;) {
+        os_unfair_lock_lock(&lock);
+        uint32_t n = 0;
+        uint64_t b = 0;
+        while (rest_n && n < 32 && now_s() - rest[rest_head].at >= rest_s() && flips >= rest[rest_head].flips + REST_FLIPS) {
+            uint32_t at = rest[rest_head].block;
+            if (n && at != b + n) break;
+            BOOL ok = vkm_alias_seq(win_lo + (uint64_t)at * BLOCK) == rest[rest_head].seq;
+            if (!ok && n) break;
+            rest_head = (rest_head + 1) % rest_cap, rest_n--;
+            if (!ok) continue;
+            if (!n) b = at;
+            n++;
+        }
+        if (n) {
+            uint32_t d = lend(win_lo + b * BLOCK, n, trap, idle);
+            n_idle += d, n_idle_all += d;
+        }
+        os_unfair_lock_unlock(&lock);
+        if (!n) return;
+    }
+}
+
+// Blocks the title keeps but whose bytes only we read, and hold elsewhere now (a texture's image): their memory lent to other
+// blocks as if the title had given them back, the title's addresses left readable, as zeroes. Not a block committed again since
+// `seq` was asked. How many were given up. `trap`: the addresses closed, so that whoever reads them is caught (diagnosis).
+uint32_t vkm_alias_drop(const uint64_t *g, const uint32_t *seq, uint32_t n, BOOL trap) {
+    uint32_t did = 0;
+    if (!win_hi) return 0;
+    for (uint32_t i = 0; i < n;) {
+        os_unfair_lock_lock(&lock);
+        // (Neighbours as one mapping, 2 MiB at most under one lock.)
+        uint32_t j = i;
+        while (j < n && j - i < 32 && g[j] == g[i] + (uint64_t)(j - i) * BLOCK && vkm_alias_seq(g[j]) == seq[j] && seq[j]) j++;
+        if (j == i) {
+            os_unfair_lock_unlock(&lock);
+            i++;
+            continue;
+        }
+        uint32_t d = lend(g[i], j - i, trap, gave);
+        n_gave += d, n_gave_all += d, did += d, i = j;
+        os_unfair_lock_unlock(&lock);
+    }
+    return did;
+}
+
+// The title hands [a, a + n) to a new owner without committing it: what was given up there gets memory again, and what was about
+// to be (`vkm_alias_seq` asked before) is not. Blocks that got memory.
+uint32_t vkm_alias_taken(uint64_t a, uint64_t n) {
+    if (!win_hi || a < win_lo || a + n > win_hi || !n) return 0;
+    uint32_t did = 0;
+    uint64_t from_ = 0;
+    for (uint64_t g = a & ~(BLOCK - 1); g < a + n; g += BLOCK) {
+        os_unfair_lock_lock(&lock);
+        uint64_t b = (g - win_lo) / BLOCK;
+        BOOL was = (gave[b] | idle[b]) != 0;
+        come_n[b]++;
+        os_unfair_lock_unlock(&lock);
+        if (was && !from_) from_ = g;
+        if (from_ && (!was || g + BLOCK >= a + n)) {
+            uint64_t to = was ? g + BLOCK : g;
+            if (vkm_alias_commit(from_, to - from_)) vkm_log("vkmtl: alias: no memory for %#llx + %#llx, given up before", from_, to - from_);
+            did += (to - from_) / BLOCK, from_ = 0;
+        }
+    }
+    return did;
+}
+
+// Whether any of [g, g + n)'s pages was given up (`vkm_alias_drop`) and neither committed again nor given back since.
+static BOOL any_of(const uint8_t *m, uint64_t g, uint64_t n) {
+    if (!win_hi || !n || g + n <= win_lo || g >= win_hi) return NO;
+    uint64_t lo = MAX(g, win_lo) - win_lo, hi = MIN(g + n, win_hi) - win_lo;
+    for (uint64_t b = lo / BLOCK; b <= (hi - 1) / BLOCK; b++) {
+        if (!m[b]) continue;
+        for (uint64_t p = MAX(lo, b * BLOCK) / HPAGE; p <= (MIN(hi, (b + 1) * BLOCK) - 1) / HPAGE; p++)
+            if (m[b] >> p % (BLOCK / HPAGE) & 1) return YES;
+    }
+    return NO;
+}
+BOOL vkm_alias_given(uint64_t g, uint64_t n) { return n_gave && any_of(gave, g, n); }
+// Whether the title's bytes at [g, g + n) are not all there: given up, or its pages free.
+BOOL vkm_alias_blank(uint64_t g, uint64_t n) { return (n_gave && any_of(gave, g, n)) || (n_idle && any_of(idle, g, n)); }
+// Blocks given up now, so far, and asked for by the mirror since.
+// Heaps without memory now, and how often one lost it and got it back.
+void vkm_alias_gave(uint64_t out[8]) { out[6] = n_idle, out[7] = n_idle_all, out[0] = n_gave, out[1] = n_gave_all, out[2] = n_gave_asked, out[3] = n_bare, out[4] = n_let, out[5] = n_back; }
+
+// Whether every host page of the block at `g` that is there comes from the heaps: the block has a place. Or had one, and its
+// memory is lent (`lend`): the title still counts it as its own, and gets it back before it writes there. (Taken for a mirror
+// of its own, the GPU never saw the title's bytes there again: commands two frames old, a hang, a crash, 2027-01-01.)
 BOOL vkm_alias_has(uint64_t g) {
     if (!win_hi || g < win_lo || g >= win_hi) return NO;
     os_unfair_lock_lock(&lock);
-    BOOL r = slot_of[(g - win_lo) / BLOCK] != 0;
+    uint64_t b = (g - win_lo) / BLOCK;
+    BOOL r = slot_of[b] != 0 || gave[b] || idle[b];
     os_unfair_lock_unlock(&lock);
     return r;
 }
@@ -729,6 +1044,7 @@ void vkm_alias_off(uint64_t g) {
 // the mirror's own, and with `*tile` UINT64_MAX for a shared one without a place now (given back by
 // the title, its place another's): unmapped until the title commits there again.
 id<MTLHeap> vkm_alias_block(VkmDevice *d, uint64_t g, uint64_t *tile) {
+    VKM_POOL
     *tile = 0;
     if (!win_hi || g < win_lo || g >= win_hi) return nil;
     uint64_t b = (g - win_lo) / BLOCK;
@@ -738,6 +1054,7 @@ id<MTLHeap> vkm_alias_block(VkmDevice *d, uint64_t g, uint64_t *tile) {
     BOOL add = s && ![in_set containsIndex:(s - 1) / hb];
     if (s) *tile = (s - 1) % hb;
     else if (!off[b]) asked[b] = 1, *tile = UINT64_MAX;
+    if (gave[b]) n_gave_asked++; // (A record's ranges are claimed whole, by an estimate: 1,900 blocks at 5-2's load, none read.)
     if (!off[b] && !mapped[b]) mapped[b] = 1, count_mapped(b, 1);
     if (add) count_in((s - 1) / hb), warm_add((s - 1) / hb), [in_set addIndex:(s - 1) / hb];
     if (add) vkm_resident_add(d, h);
@@ -792,7 +1109,7 @@ uint64_t vkm_alias_cold(void) {
     char *in = malloc(pages);
     for (uint32_t h = k;; h += 8) {
         os_unfair_lock_lock(&lock);
-        void *p = h < heaps.count && ![in_set containsIndex:h] ? views[h].contents : NULL;
+        void *p = h < heaps.count && !is_bare[h] && ![in_set containsIndex:h] ? heap_at[h] : NULL;
         BOOL end = h >= heaps.count;
         os_unfair_lock_unlock(&lock);
         if (end) break;
@@ -857,5 +1174,56 @@ void vkm_alias_census(uint32_t out[3][5]) {
         for (int i = 0; i < 3; i++) out[k][i] = (uint32_t)(c[k][i] * HPAGE >> 20);
         out[k][4] = (uint32_t)(c[k][5] * HPAGE >> 20);
         out[k][3] = c[k][3] ? (uint32_t)(100 * c[k][4] / c[k][3]) : 0;
+    }
+}
+
+// What the heaps hold, in MiB: with memory, their blocks that are someone's, pages of these in RAM or packed, the places that
+// are nobody's, pages of these in RAM or packed (zeroes that count as ours). (Diagnosis.)
+void vkm_alias_holes(uint32_t out[6]) {
+    os_unfair_lock_lock(&lock);
+    uint64_t n = heaps.count * hb, o[6] = {0};
+    uint8_t *own = calloc(n + 1, 1);
+    for (uint64_t b = 0; b < (win_hi - win_lo) / BLOCK; b++) if (slot_of[b] && live[b]) own[slot_of[b] - 1] = 1;
+    for (uint32_t h = 0; h < n / hb; h++) {
+        if (is_bare && h < held_cap && is_bare[h]) continue;
+        o[0] += hb * 4;
+        int d[64 * 4];
+        mach_vm_size_t c = hb * 4;
+        if (hb > 64 || mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)heap_at[h], c * HPAGE, (mach_vm_address_t)d, &c)) continue;
+        for (uint32_t i = 0; i < hb * 4; i++) {
+            int k = own[h * hb + i / 4] ? 1 : 3;
+            o[k]++, o[k + 1] += (d[i] & (VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_PAGED_OUT)) != 0;
+        }
+    }
+    os_unfair_lock_unlock(&lock);
+    free(own);
+    for (int i = 0; i < 6; i++) out[i] = (uint32_t)(o[i] >> 6);
+}
+
+// The same by who has it (`who`: the title's allocator of an address, 0 its page allocator's free pages), in host pages:
+// committed, in RAM, in the compressor, of both all zero, nothing touched yet, in heaps the GPU has resident.
+void vkm_alias_census_who(uint8_t (*who_has)(uint64_t g), uint64_t out[256][6]) {
+    for (uint64_t b = 0; b < (win_hi - win_lo) / BLOCK; b++) {
+        uint32_t s = slot_of[b];
+        uint8_t l = live[b];
+        if (!s || !l) continue;
+        os_unfair_lock_lock(&lock);
+        BOOL set = [in_set containsIndex:(s - 1) / hb];
+        os_unfair_lock_unlock(&lock);
+        uint64_t *o = out[who_has(win_lo + b * BLOCK)];
+        const uint64_t *m = (const uint64_t *)block_ptr(s);
+        int d[BLOCK / HPAGE] = {0};
+        mach_vm_size_t n = BLOCK / HPAGE;
+        mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)m, BLOCK, (mach_vm_address_t)d, &n);
+        for (int i = 0; i < (int)(BLOCK / HPAGE); i++) {
+            if (!(l >> i & 1)) continue;
+            BOOL in = (d[i] & VM_PAGE_QUERY_PAGE_PRESENT) != 0, packed = !in && (d[i] & VM_PAGE_QUERY_PAGE_PAGED_OUT);
+            o[0]++, o[1] += in, o[2] += packed, o[4] += !in && !packed, o[5] += set;
+            if (!in && !packed) continue;
+            const uint64_t *w = m + i * HPAGE / 8;
+            size_t j = 0;
+            while (j < HPAGE / 8 && !w[j]) j++;
+            o[3] += j == HPAGE / 8;
+        }
     }
 }

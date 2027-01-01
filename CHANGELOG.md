@@ -2,6 +2,17 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.14
+
+- 3 to 6 GB less memory. Standing at the start of a level with the settings a 24 GB Mac gets, measured on an M3 Max: 1-1 takes 15.2 GB
+  instead of 18.5, 2-1 15.0 instead of 19.2, 4-1 14.9 instead of 20.7. Textures lay in memory twice, as the game's own bytes and as
+  Metal's; now they lie there once. Memory the game has freed goes back to macOS.
+- Fewer and shorter pauses when memory is tight: 1.1 seconds lost to long frames instead of 2.1 in a test that leaves the game as much
+  memory as a 24 GB Mac has, the longest frame about 90 ms instead of 260.
+- More shaders are prepared before the game. The game's code and the shaders are built once more after this update: about eight minutes
+  on an M3 Max. Your saves stay as they are.
+- A file of the shader store that grew with every start, and was read whole each time, is kept small.
+
 ## 0.1.13
 
 - The launcher takes both executables of version 01.007.000. Until now it refused one of them, with the message that the copy may be of

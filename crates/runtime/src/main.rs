@@ -1111,6 +1111,18 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     #[cfg(target_os = "macos")]
                     (Some("memcensus"), _) => {
                         std::thread::spawn(|| info!("the title's shared memory (MiB committed, of zero pages, of zero blocks, % the rest packs to, untouched yet): not resident, resident and never bound, bound: {:?}", ::native::gpu::alias_census()));
+                        std::thread::spawn(|| {
+                            extern "C" fn who(g: u64) -> u8 {
+                                engine::owner(g)
+                            }
+                            let names = engine::names();
+                            let mut v: Vec<_> = ::native::gpu::alias_census_who(who).into_iter().enumerate().filter(|(_, o)| o[0] > 0).collect();
+                            v.sort_by_key(|(_, o)| std::cmp::Reverse(o[0]));
+                            for (i, o) in v {
+                                let n = if i == 0 { "nobody's (free, or outside the page allocator)" } else { names.get(&(i as u8)).map_or("?", |s| s) };
+                                info!("the title's memory of {n} (MiB): committed {}, in RAM {}, packed {}, all zero of these {}, untouched {}, in heaps the GPU has {}", o[0] >> 6, o[1] >> 6, o[2] >> 6, o[3] >> 6, o[4] >> 6, o[5] >> 6);
+                            }
+                        });
                         Ok(())
                     }
                     // (`native counts`: the execution counts of the programs `DS_NATIVE_COUNT_PROGS`
@@ -3218,6 +3230,7 @@ This happens when other software takes that range. Restart the PC and try again.
     playerbench::start(&cfg.paths);
     exception::install();
     heapsites::start();
+    heapsites::start_areas();
     recslab::start();
     hosted::init();
     hosted::self_test_maybe();

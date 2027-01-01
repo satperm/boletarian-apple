@@ -199,7 +199,15 @@ struct AprFile {
     size: u64,
     handle: Mutex<Option<Arc<File>>>,
     /// Content the port serves from memory (`crate::pcsettings`: title files it extends).
-    mem: Option<Arc<Vec<u8>>>,
+    mem: Option<Served>,
+}
+
+/// Where the port's own content of a file is.
+enum Served {
+    Held(Arc<Vec<u8>>),
+    /// A button picture: asked for at each read, so that it does not stay here for good once `pcsettings` has dropped it
+    /// (25 MiB held by this table alone, 2027-01-01).
+    Asked,
 }
 
 impl AprFile {
@@ -253,7 +261,7 @@ fn resolve_path(guest: &str) -> Result<(u32, u64), i32> {
         crate::hle::kernel::fs::Found::Host(_) => None,
     };
     let path: Arc<str> = guest.into();
-    t.files.push(Arc::new(AprFile { path: path.clone(), zar, size: md.size, handle: Mutex::new(None), mem }));
+    t.files.push(Arc::new(AprFile { path: path.clone(), zar, size: md.size, handle: Mutex::new(None), mem: mem.map(|d| if crate::pcsettings::prompts::serves(guest) { Served::Asked } else { Served::Held(d) }) }));
     let id = t.files.len() as u32;
     t.by_path.insert(path, id);
     Ok((id, md.size))
@@ -470,7 +478,11 @@ fn read_into_(file_id: u32, dest: u64, size: u64, offset: u64) -> Result<(), i32
         crate::warn!("apr: read of {} [{offset:#x}+{size:#x}] past end of file ({:#x})", f.path, f.size);
         return Err(EINVAL);
     }
-    if let Some(d) = &f.mem {
+    if let Some(m) = &f.mem {
+        let d = match m {
+            Served::Held(d) => d.clone(),
+            Served::Asked => crate::pcsettings::generated(&f.path).ok_or(EIO)?,
+        };
         let _w = crate::memhooks::host_write(dest, size);
         let what = || format!("apr: read {} [{offset:#x}] into {dest:#x} (memory)", f.path);
         let src = &d[offset as usize..(offset + size) as usize];

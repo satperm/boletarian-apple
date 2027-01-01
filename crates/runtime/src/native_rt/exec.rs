@@ -277,16 +277,16 @@ static SNAP_OWN_SAME: AtomicU64 = AtomicU64::new(0);
 /// work had written the mirror's page since: the CPU's bytes there (the loading clouds' UI
 /// constants, written the same as frames before) stayed the work's, and the clouds came back over
 /// the scene for single frames at the arrival, run -025051.
-static EXEC_WRITES: OnceLock<Vec<AtomicU32>> = OnceLock::new();
+static EXEC_WRITES: OnceLock<&'static [AtomicU32]> = OnceLock::new();
 /// And the walk's flip of that write (`own_same`'s recycled memory).
-static EXEC_WRITE_FLIPS: OnceLock<Vec<AtomicU32>> = OnceLock::new();
+static EXEC_WRITE_FLIPS: OnceLock<&'static [AtomicU32]> = OnceLock::new();
 
 fn exec_writes() -> &'static [AtomicU32] {
-    EXEC_WRITES.get_or_init(|| (0..(SPAN_END - SPAN_BASE) >> 16).map(|_| AtomicU32::new(0)).collect())
+    EXEC_WRITES.get_or_init(|| ::native::exec::zeros(((SPAN_END - SPAN_BASE) >> 16) as usize))
 }
 
 fn exec_write_flips() -> &'static [AtomicU32] {
-    EXEC_WRITE_FLIPS.get_or_init(|| (0..(SPAN_END - SPAN_BASE) >> 16).map(|_| AtomicU32::new(0)).collect())
+    EXEC_WRITE_FLIPS.get_or_init(|| ::native::exec::zeros(((SPAN_END - SPAN_BASE) >> 16) as usize))
 }
 
 /// Each 64 KiB of the marks' window, the executor's flip (plus one; 0: never) when the GPU's
@@ -1532,6 +1532,9 @@ static EXEC_PAUSED: AtomicBool = AtomicBool::new(false);
 /// Every frame drawn: the flips the executor has run or dropped (`Front::flip` bounds the
 /// title's lead on it to `LAG_FLIPS`).
 static EXEC_FLIPS_DONE: AtomicU64 = AtomicU64::new(0);
+pub fn flips_done() -> u64 {
+    EXEC_FLIPS_DONE.load(Ordering::Relaxed)
+}
 /// Every frame drawn: how many flips the title may run ahead of the executor before it waits at
 /// a flip (at most `LAG_WAIT_MAX` a flip, not while the executor's queued work waits for the
 /// title's). Unbounded, the title ran seconds ahead at the main menu: the wait snapshots of
@@ -2765,8 +2768,8 @@ static CLEAR_TOUCHED: AtomicU64 = AtomicU64::new(0);
 /// `DS_NATIVE_WB_OWNERS=1` (the holds' census): the pages of the span (from `MARKS_BASE`, a bit each) the front read
 /// in the MiBs `clear_hold` watches or found read.
 fn front_read_pages() -> &'static [AtomicU64] {
-    static P: OnceLock<Vec<AtomicU64>> = OnceLock::new();
-    P.get_or_init(|| (0..(rdna::kernels::MARK_SPAN_BYTES >> 12).div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+    static P: OnceLock<&'static [AtomicU64]> = OnceLock::new();
+    P.get_or_init(|| ::native::exec::zeros(((rdna::kernels::MARK_SPAN_BYTES >> 12).div_ceil(64)) as usize))
 }
 
 /// Whether the front read a page of [p0, p1) (page numbers) by `front_read_pages`.
@@ -3514,6 +3517,33 @@ fn sim_stall() -> Option<(u64, u64, u8)> {
 fn sim_driver_hang() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_SIM_DRIVER_HANG").ok().as_deref() == Some("1"))
+}
+
+/// The walk's last waits: packet (guest), label, reference, walk flip, when (us), its bytes' memory then (`guest_story`).
+static WAITS: parking_lot::Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, [u64; 4])>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+fn waits_note(at: u64, addr: u64, reference: u64, flip: u64) {
+    // (What a good frame's look like, for the one that nothing meets.)
+    if reference > 1 && (3000..3004).contains(&flip) {
+        crate::info!("native exec: at walk flip {flip} a wait on {addr:#x} for {reference} in the packet at {at:#x}, the label now {:?}; {}", guest_value(addr, false), super::shadow::title_frame(0));
+    }
+    let mut w = WAITS.lock();
+    if w.len() >= 4096 {
+        w.pop_front();
+    }
+    w.push_back((at, addr, reference, flip, crate::gpu::hitch::now_us(), ::native::gpu::guest_story(at)));
+}
+/// Those on the label at `addr` (diagnosis: a wait that nothing meets): each with its packet's words as they are now.
+fn waits_tell(addr: u64) {
+    let now = crate::gpu::hitch::now_us();
+    let w: Vec<_> = WAITS.lock().iter().filter(|w| w.1 == addr).copied().collect();
+    for (at, _, r, flip, us, st) in w.iter().rev().take(8) {
+        let words: Vec<u32> = if crate::gpu::cp::valid(*at, 32) && crate::mem::host_readable(*at, 32) { (0..8).map(|k| unsafe { ((*at + 4 * k) as *const u32).read_volatile() }).collect() } else { Vec::new() };
+        crate::warn!(
+            "native exec: a wait on {addr:#x} for {r:#x} met by the walk at its flip {flip}, {:.1} ms ago, in its packet at {at:#x}, whose words now are {words:x?}; its block's commits, ms since it was let go, since it was lent, state: then {st:?}, now {:?}",
+            now.saturating_sub(*us) as f64 / 1e3,
+            ::native::gpu::guest_story(*at)
+        );
+    }
 }
 
 fn prebuild_on() -> bool {
@@ -4441,14 +4471,14 @@ struct Looks {
     /// its write watch was reset (0: never looked at); `LOOKING` or `LOOKING_EXEC` while a look of
     /// it is under way. A window is claimed by one taker at a time (a compare-exchange), and its
     /// clock kept only once the pages its look found are in `wdirty`.
-    looked: Vec<AtomicU64>,
+    looked: &'static [AtomicU64],
     /// A bit a page: the write watch's looks found it written and no take has copied it since.
-    wdirty: Vec<AtomicU64>,
+    wdirty: &'static [AtomicU64],
     /// Armed windows (`arm_on`): each window's executor flip (+1) when a look last found it written
     /// or first looked at it (0: never looked at), and the windows armed through the host by us (a
     /// bit each).
-    quiet: Vec<AtomicU32>,
-    armed: Vec<AtomicU64>,
+    quiet: &'static [AtomicU32],
+    armed: &'static [AtomicU64],
 }
 
 fn looks() -> &'static Looks {
@@ -4457,10 +4487,10 @@ fn looks() -> &'static Looks {
         let pages = (rdna::kernels::MARK_SPAN_BYTES >> 12) as usize;
         let nwin = pages >> look_shift();
         Looks {
-            looked: (0..nwin).map(|_| AtomicU64::new(0)).collect(),
-            wdirty: (0..pages / 64).map(|_| AtomicU64::new(0)).collect(),
-            quiet: (0..nwin).map(|_| AtomicU32::new(0)).collect(),
-            armed: (0..nwin.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            looked: ::native::exec::zeros(nwin as usize),
+            wdirty: ::native::exec::zeros((pages / 64) as usize),
+            quiet: ::native::exec::zeros(nwin as usize),
+            armed: ::native::exec::zeros(nwin.div_ceil(64) as usize),
         }
     })
 }
@@ -7603,7 +7633,7 @@ fn room_vram_pct() -> u64 {
 
 /// `DS_NATIVE_IMAGE_CENSUS=1` (diagnosis): every 400 flips, the executor's images by kind
 /// (`Reg::census_line`).
-fn image_census_on() -> bool {
+pub fn image_census_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_IMAGE_CENSUS").ok().as_deref() == Some("1"))
 }
@@ -8599,22 +8629,22 @@ static EXEC_SLAB_FREE: AtomicU64 = AtomicU64::new(0);
 /// Every frame drawn: the title's flip (plus one; 0: never) at which the walk last read or wrote
 /// each 64 KiB of the span (`Front::take`, its CP writes, fills and copies): the executor gives
 /// back the mirror's pages untouched for long (`Run::mirror_trim`). And the walk's flip now.
-static TOUCH: OnceLock<Vec<std::sync::atomic::AtomicU32>> = OnceLock::new();
+static TOUCH: OnceLock<&'static [std::sync::atomic::AtomicU32]> = OnceLock::new();
 pub static WALK_FLIP: AtomicU64 = AtomicU64::new(0);
 const TOUCH_SHIFT: u32 = 16;
 
 fn touch_map() -> &'static [std::sync::atomic::AtomicU32] {
-    TOUCH.get_or_init(|| (0..((SPAN_END - SPAN_BASE) >> TOUCH_SHIFT)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
+    TOUCH.get_or_init(|| ::native::exec::zeros(((SPAN_END - SPAN_BASE) >> TOUCH_SHIFT) as usize))
 }
 
 /// Guest bytes [a, b) touched by the walk at its flip now (`TOUCH`).
 /// The executor's flip (plus one) at the last use of each 64 KiB block of the span through an
 /// import: a copy from it into the mirror (the takes', the uploads', a snapshot's) or the GPU's
 /// results landing in it (`Run::stamp_landed`), for the imports' release (`Imports::idle`).
-static IMPORT_USE: OnceLock<Vec<std::sync::atomic::AtomicU32>> = OnceLock::new();
+static IMPORT_USE: OnceLock<&'static [std::sync::atomic::AtomicU32]> = OnceLock::new();
 
 fn import_use_map() -> &'static [std::sync::atomic::AtomicU32] {
-    IMPORT_USE.get_or_init(|| (0..((SPAN_END - SPAN_BASE) >> TOUCH_SHIFT)).map(|_| std::sync::atomic::AtomicU32::new(0)).collect())
+    IMPORT_USE.get_or_init(|| ::native::exec::zeros(((SPAN_END - SPAN_BASE) >> TOUCH_SHIFT) as usize))
 }
 
 /// Guest bytes [a, b) used through their import at the executor's flip `flip` (`IMPORT_USE`).
@@ -11464,6 +11494,8 @@ pub struct Front {
     stretch_start: usize,
     /// The takes' stamp of this submission (`take_stamp_sub`).
     take_stamp: u64,
+    /// Where the packet being walked lies (guest).
+    pub packet_at: u64,
     /// `look_early`: the stretch's ranges handed to the look thread already, and their stamp.
     early_sent: usize,
     early_stamp: u64,
@@ -11520,7 +11552,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { safe_from: 0, safe_said: 0, draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), bar_held: false, ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), late_fills: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { safe_from: 0, safe_said: 0, draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, packet_at: 0, early_sent: 0, early_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), bar_held: false, ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_at: HashMap::new(), meta_blocks: Default::default(), late_fills: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -14965,6 +14997,7 @@ impl Front {
                         crate::info!("native exec: the walk meets a wait at {addr:#x} (function {}, reference {reference:#x}) in queue {:#x}'s submission handed over at {} us: the label now {:x?}", c & 7, self.queue, super::shadow::CUR_HAND_NS.load(Ordering::Relaxed) / 1000, guest_value(addr, wide));
                     }
                 }
+                waits_note(self.packet_at, addr, reference, self.flips);
                 self.push_op(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide), sub: Some((self.queue, self.sub_index)) });
                 if dep_census_on() {
                     dep_census_reset(self.queue);
@@ -18436,6 +18469,10 @@ impl Run {
                 self.wait_value(addr, wide),
                 self.is_fresh(addr, wide)
             );
+        }
+        if n <= 6 {
+            waits_tell(addr);
+            crate::warn!("native exec: now {}; at the last hand-overs: {}", super::shadow::title_frame(0), super::shadow::HANDS.lock().iter().rev().take(6).map(|h| format!("#{} {}", h.0, h.1)).collect::<Vec<_>>().join("; "));
         }
         STUCK_PASSING.store(true, Ordering::Relaxed);
         self.run_front(q);
@@ -22344,6 +22381,13 @@ impl Run {
                     // is short: the emptiest slab drained, a little every 30 flips, while the slabs'
                     // holes come to 512 MiB and an eighth of what is given out. After five levels 3.1
                     // of 5.4 GB of slabs were holes, 2026-12-23. `DS_NATIVE_SLAB_DRAIN=0`: never.)
+                    if super::tex::once_on() && self.flips % 20 == 7 {
+                        let lx = self.k.sync();
+                        lx.img.evict_cold(&mut lx.ex, 300, 32 << 20);
+                        if self.flips % if image_census_on() { 300 } else { 1800 } < 20 {
+                            crate::info!("native exec: {}", lx.img.cold_line());
+                        }
+                    }
                     if cfg!(target_os = "macos") && !pressed && slab_drain_on() && self.flips >= self.stats.last_drain + 30 {
                         self.stats.last_drain = self.flips;
                         let lx = self.k.sync();
@@ -22357,6 +22401,7 @@ impl Run {
                     if image_census_on() && self.flips >= self.stats.last_image_census + 400 {
                         self.stats.last_image_census = self.flips;
                         crate::info!("native exec: the images by kind at flip {}: {}", self.flips, self.k.sync().img.census_line(30));
+                        crate::info!("native exec: textures held twice at flip {}: {}", self.flips, self.k.sync().img.once_line(300));
                         // (The mirror's pages inside the images' guest spans, held twice: MiB by
                         // the image's kind (a texture, the GPU's) and by the walk's last touch of
                         // the page, in its last 2 flips, 120, longer, never.)

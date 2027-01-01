@@ -279,6 +279,17 @@ VKAPI_ATTR void VKAPI_CALL vkm_FreeMemory(VkDevice dv, VkDeviceMemory mem, const
     VKM_FREE(mem);
 }
 
+// A piece of memory out of the residency set (`on` NO) for as long as no work names it: its pages are the system's to pack or
+// swap out. In it again before work that does (a submission waits for that).
+void vkm_memory_resident(VkDevice dv, VkDeviceMemory mem, BOOL on) {
+    VKM_POOL
+    VkmDevice *d = VKM_GET(VkmDevice, dv);
+    VkmMemory *m = VKM_GET(VkmMemory, mem);
+    id<MTLAllocation> a = m.heap ?: (id<MTLAllocation>)m.buf;
+    if (on) vkm_resident_add(d, a);
+    else vkm_resident_remove(d, a);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkm_MapMemory(VkDevice dv, VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize size, VkMemoryMapFlags f, void **out) {
     VKM_POOL
     (void)dv, (void)size, (void)f;

@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn vkm_set_fatal(f: Option<extern "C" fn(*const std::ffi::c_char)>);
     fn vkm_refused_ms() -> f64;
     fn vkm_small_mac() -> bool;
+    fn vkm_memory_resident(dv: u64, mem: u64, on: bool);
     fn ds_msl_build() -> u64;
     fn vkm_refused_count() -> u64;
     fn vkm_save_caches();
@@ -28,12 +29,25 @@ unsafe extern "C" {
     fn vkm_alias_commit(a: u64, n: u64) -> u64;
     fn vkm_alias_gone(a: u64, n: u64);
     fn vkm_alias_off(g: u64);
+    fn vkm_alias_seq(g: u64) -> u32;
+    fn vkm_alias_look(g: u64) -> u32;
+    fn vkm_alias_times(g: u64, out: *mut u64);
+    fn vkm_alias_holes(out: *mut u32);
+    fn vkm_alias_drop(g: *const u64, seq: *const u32, n: u32, trap: bool) -> u32;
+    fn vkm_alias_given(g: u64, n: u64) -> bool;
+    fn vkm_alias_blank(g: u64, n: u64) -> bool;
+    fn vkm_alias_taken(a: u64, n: u64) -> u32;
+    fn vkm_alias_gave(out: *mut u64);
+    fn vkm_alias_freed(a: u64, n: u64, flips: u64);
+    fn vkm_alias_rest(trap: bool, flips: u64);
+    fn vkm_alias_silent() -> u32;
     fn vkm_alias_has(g: u64) -> bool;
     fn vkm_alias_warm_guest(g: u64, n: u64);
     fn vkm_alias_stats(out: *mut u64);
     fn vkm_alias_place(g: u64) -> u32;
     fn vkm_alias_pieces(out: *mut u32);
     fn vkm_alias_census(out: *mut [u32; 5]);
+    fn vkm_alias_census_who(who: extern "C" fn(u64) -> u8, out: *mut [u64; 6]);
     fn vkm_alias_story(g: u64, slot: *mut u64, came: *mut f64, gone: *mut f64, before: *mut u64, pages: *mut u32) -> bool;
 }
 
@@ -62,6 +76,56 @@ pub fn alias_has(g: u64) -> bool {
 pub fn alias_off(g: u64) {
     unsafe { vkm_alias_off(g) }
 }
+pub fn alias_seq(g: u64) -> u32 {
+    unsafe { vkm_alias_seq(g) }
+}
+/// What the shared heaps hold, MiB (diagnosis): `vkm_alias_holes`.
+pub fn alias_holes() -> [u32; 6] {
+    let mut o = [0; 6];
+    unsafe { vkm_alias_holes(o.as_mut_ptr()) };
+    o
+}
+pub fn alias_times(g: u64) -> [u64; 4] {
+    let mut o = [0; 4];
+    unsafe { vkm_alias_times(g, o.as_mut_ptr()) };
+    o
+}
+/// The block at `g` (diagnosis): `vkm_alias_look`.
+pub fn alias_look(g: u64) -> u32 {
+    unsafe { vkm_alias_look(g) }
+}
+/// Blocks (guest address, their `alias_seq` when last looked at) given up: `vkm_alias_drop`.
+pub fn alias_drop(b: &[(u64, u32)], trap: bool) -> u32 {
+    let (g, s): (Vec<u64>, Vec<u32>) = b.iter().copied().unzip();
+    unsafe { vkm_alias_drop(g.as_ptr(), s.as_ptr(), g.len() as u32, trap) }
+}
+pub fn alias_taken(a: u64, n: u64) -> u32 {
+    unsafe { vkm_alias_taken(a, n) }
+}
+pub fn alias_given(g: u64, n: u64) -> bool {
+    unsafe { vkm_alias_given(g, n) }
+}
+/// Whether the title's bytes there are not all in memory (given up, or free pages of its): `vkm_alias_blank`.
+pub fn alias_blank(g: u64, n: u64) -> bool {
+    unsafe { vkm_alias_blank(g, n) }
+}
+/// The title put [a, a + n) on its list of free pages: `vkm_alias_freed`.
+pub fn alias_freed(a: u64, n: u64, flips: u64) {
+    unsafe { vkm_alias_freed(a, n, flips) }
+}
+/// The memory of those freed a while ago given back: `vkm_alias_rest`.
+pub fn alias_rest(trap: bool, flips: u64) {
+    unsafe { vkm_alias_rest(trap, flips) }
+}
+/// Pages given up that hold bytes: `vkm_alias_silent`.
+pub fn alias_silent() -> u32 {
+    unsafe { vkm_alias_silent() }
+}
+pub fn alias_gave() -> [u64; 8] {
+    let mut o = [0; 8];
+    unsafe { vkm_alias_gave(o.as_mut_ptr()) };
+    o
+}
 pub fn alias_gone(a: u64, n: u64) {
     unsafe { vkm_alias_gone(a, n) }
 }
@@ -88,6 +152,13 @@ pub fn alias_warm(g: u64, n: u64) {
 /// The place (64 KiB) of the block at `g` in the shared heaps, from 1 on; 0: none.
 pub fn alias_place(g: u64) -> u32 {
     unsafe { vkm_alias_place(g) }
+}
+/// The title's committed memory by its allocators (diagnosis, seconds long), in host pages: committed, in RAM, in the
+/// compressor, all zero of these two, untouched, in heaps the GPU has resident.
+pub fn alias_census_who(who: extern "C" fn(u64) -> u8) -> Vec<[u64; 6]> {
+    let mut o = vec![[0; 6]; 256];
+    unsafe { vkm_alias_census_who(who, o.as_mut_ptr()) };
+    o
 }
 /// What the title's committed memory holds (diagnosis, seconds long): for the blocks in heaps the GPU
 /// has not resident, resident but never bound, bound: MiB committed, of zero pages, of zero blocks,
@@ -116,6 +187,14 @@ pub fn set_log(f: fn(&str)) {
     let _ = LOG.set(f);
 }
 
+/// A line of the host's own about this layer, where its lines go.
+pub fn say(s: &str) {
+    match LOG.get() {
+        Some(f) => f(s),
+        None => eprintln!("{s}"),
+    }
+}
+
 static FATAL: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
 extern "C" fn fatal_line(s: *const std::ffi::c_char) {
@@ -131,6 +210,10 @@ pub fn set_fatal(f: fn(&str)) {
 }
 
 /// A Mac with less than 32 GB (`alias.m`).
+/// Device memory (`VkDevice`, `VkDeviceMemory`) in the residency set or out of it: `vkm_memory_resident`.
+pub fn memory_resident(dv: u64, mem: u64, on: bool) {
+    unsafe { vkm_memory_resident(dv, mem, on) }
+}
 pub fn small_mac() -> bool {
     unsafe { vkm_small_mac() }
 }

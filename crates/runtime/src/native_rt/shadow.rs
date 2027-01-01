@@ -911,7 +911,7 @@ enum PreCmd {
     Draw { stages: Vec<PreStage>, planned: Result<super::draws::Plan, &'static str> },
     /// A draw with a stage the walk makes: the registers its plan needs.
     DrawRaw { stages: Vec<PreStage>, regs: Box<Regs>, ds: DrawState, cmd: Command },
-    Effect { op: u32, payload: pm4::Words },
+    Effect { op: u32, payload: pm4::Words, at: u64 },
     Cond(Option<u64>),
     /// A flip, with when the pre-walk and the records' thread handed its chunk on
     /// (`hand_clock_ns`, 0 where none did: the chain's walk part by stage, `exec::chain_note`).
@@ -1237,7 +1237,7 @@ fn rec_thread(worker: usize) {
                         rec_fill(&mut ps, st);
                     }
                 }
-                PreCmd::Effect { op, payload } if census => {
+                PreCmd::Effect { op, payload, .. } if census => {
                     let w = |k: usize| payload.get(k).copied().unwrap_or(0);
                     let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
                     let mut written: Option<(u64, u64)> = None;
@@ -1968,7 +1968,7 @@ fn gpu_chain_sets(plan: &rdna::analysis::Plan) -> (u64, u64) {
 /// A program of the title's kept for the session, once for all the addresses its code stands at: with the words its
 /// instructions cover, its writer once the walk has met it.
 struct Kept {
-    prog: Prog,
+    prog: &'static Prog,
     end: usize,
     writer: OnceLock<Writer<'static>>,
 }
@@ -1979,6 +1979,29 @@ struct Kept {
 static KEPT: Mutex<Option<HashMap<(u64, u8, u16), &'static Kept>>> = Mutex::new(None);
 /// Asked of `KEPT`: [found, made].
 pub(crate) static KEPT_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A program kept for the session, one for the walk and the preparation together (`prep::program`): each made and kept its
+/// own of the ~13,000 they both have, plan, spec and layout twice (2027-01-01). `DS_NATIVE_PROG_ONCE=0`: as before.
+pub(super) fn keep(mut p: Prog) -> &'static Prog {
+    static ONE: Mutex<Option<HashMap<u64, &'static Prog>>> = Mutex::new(None);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("DS_NATIVE_PROG_ONCE").ok().as_deref() != Some("0")) {
+        return Box::leak(Box::new(p));
+    }
+    let mut g = ONE.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    // (The same code, stage and user dwords: the same program. Another code under the same number is kept beside it.)
+    let have = m.get(&p.id).copied();
+    if let Some(k) = have.filter(|k| k.hash == p.hash && k.spec.dyn_sampled == p.spec.dyn_sampled && k.insts.words[..] == p.insts.words[..]) {
+        return k;
+    }
+    p.plan.trim();
+    let k: &'static Prog = Box::leak(Box::new(p));
+    if have.is_none() {
+        m.insert(k.id, k);
+    }
+    k
+}
 
 /// The program at `addr` for a stage read, and made (`make_prog`) unless one of the same code is kept.
 fn read_and_make(kind: u8, addr: u64, user_sgprs: u16) -> Result<&'static Kept, String> {
@@ -2012,7 +2035,7 @@ fn read_and_make(kind: u8, addr: u64, user_sgprs: u16) -> Result<&'static Kept, 
             crate::info!("native exec: traced program {hash:016x} at {addr:#x} ({end} words, kind {kind}, {user_sgprs} user SGPRs): resource {i}: {:?}, written {}, read {}, formatted {}, atomic {}, table {:?}, extent {:?}, dwords {:?}", r.kind, r.written, r.read, r.formatted, r.atomic, r.table, r.extent, r.dwords);
         }
     }
-    let k: &'static Kept = Box::leak(Box::new(Kept { prog: p, end, writer: OnceLock::new() }));
+    let k: &'static Kept = Box::leak(Box::new(Kept { prog: keep(p), end, writer: OnceLock::new() }));
     KEPT.lock().get_or_insert_with(HashMap::new).insert(key, k);
     Ok(k)
 }
@@ -2060,7 +2083,7 @@ fn tile_class(insts: &[rdna::Inst]) -> bool {
 
 /// A program with its writer.
 fn with_writer(k: &'static Kept) -> (&'static Prog, &'static Writer<'static>) {
-    (&k.prog, k.writer.get_or_init(|| writer_of(&k.prog)))
+    (k.prog, k.writer.get_or_init(|| writer_of(k.prog)))
 }
 
 fn writer_of(p: &'static Prog) -> Writer<'static> {
@@ -3223,6 +3246,7 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                 }
                 Some(Command::Effect { op, payload }) => {
                     if let Some(f) = st.exec.as_mut() {
+                        f.packet_at = addr + 4 * p.at as u64;
                         f.effect(op, &payload);
                     }
                 }
@@ -3327,8 +3351,9 @@ fn walk_list(st: &mut State, _queue: u32, list: Vec<PreCmd>) {
                     f.stream();
                 }
             }
-            PreCmd::Effect { op, payload } => {
+            PreCmd::Effect { op, payload, at } => {
                 if let Some(f) = st.exec.as_mut() {
+                    f.packet_at = at;
                     f.effect(op, &payload);
                 }
             }
@@ -4387,7 +4412,11 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                         cond_end = Some(p.at + 1 + payload.len() + (payload[3] & 0x3FFF) as usize);
                         ps.list.push(PreCmd::Cond(Some(a)));
                     } else {
-                        ps.list.push(PreCmd::Effect { op, payload });
+                        let at = addr + 4 * p.at as u64;
+                        if op == pm4::op::WAIT_REG_MEM && payload.len() >= 4 {
+                            old_wait(at, &payload, queue, ps.seq, (addr, dwords, depth));
+                        }
+                        ps.list.push(PreCmd::Effect { op, payload, at });
                     }
                 }
                 Some(Command::Private { op: 1, args }) => {
@@ -5055,6 +5084,35 @@ pub(crate) fn title_frame(queue: u32) -> TitleFrame {
         }
     }
     t
+}
+
+/// A wait for less than its label already holds, met by the pre-walk: commands of an earlier frame (on 2027-01-01 a tour
+/// stood still at 4-2: a whole frame's waits two frames old). Said with the packet's place and the title's frame as they
+/// are, and whether the packet's words change within the next half second (read too early) or not.
+fn old_wait(at: u64, w: &[u32], queue: u32, seq: u64, buf: (u64, u32, u32)) {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let (a, r) = ((w[1] as u64 & !3) | (w[2] as u64) << 32, w[3]);
+    if w[0] & 7 != 3 || w[0] >> 4 & 3 != 1 || r < 100 || !crate::gpu::cp::guest_readable(a, 4) {
+        return;
+    }
+    let now = unsafe { (a as *const u32).read_volatile() };
+    if now <= r || now - r > 64 || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 48 {
+        return;
+    }
+    let hands: Vec<String> = HANDS.lock().iter().rev().take(4).map(|h| format!("submission {} {}", h.0, h.1)).collect();
+    crate::warn!("native shadow: a wait for the past: {a:#x} for {r}, where {now} stands, in queue {queue:#x}'s packet at {at:#x} (submission {seq}, its buffer {:#x} of {} dwords, depth {}); {}; the last hand-overs: {hands:?}; its memory {:?}", buf.0, buf.1, buf.2, title_frame(queue), ::native::gpu::guest_story(at));
+    std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        while t.elapsed().as_millis() < 500 {
+            let x = unsafe { ((at + 16) as *const u32).read_volatile() };
+            if x != r {
+                crate::warn!("native shadow: the wait for the past in the packet at {at:#x} says {x} after {:.1} ms: it was read too early", t.elapsed().as_secs_f64() * 1e3);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        crate::warn!("native shadow: the wait for the past in the packet at {at:#x} still says {r} after 500 ms");
+    });
 }
 
 /// `title_frame` at each hand-over of the last 256 (diagnosis, `exec::hits_allocator`).

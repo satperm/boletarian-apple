@@ -37,7 +37,67 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_CreateCommandPool(VkDevice dv, const VkComman
     return VK_SUCCESS;
 }
 
+// Command buffers in nobody's use. The executor takes the one given back last, so a peak's others (a level's load: 41 of
+// them where 8 to 12 do) lie idle for good, each with its allocator's memory and its upload ring: 410 MiB on a 24 GB Mac,
+// 450 here (2027-01-01). One that has lain 10 s since its reset gives both up, one a second; its next begin makes a new
+// allocator, and the ring grows by need as ever. `VKM_CMD_IDLE=<seconds>`; 0: kept for good, as before.
+static os_unfair_lock idle_lock = OS_UNFAIR_LOCK_INIT;
+static struct { void *c; double at; } idle[256];
+static int idle_n;
+_Atomic long vkm_mem_idled;
+static double idle_ms(void) {
+    static double ms = -1;
+    if (ms < 0) ms = (getenv("VKM_CMD_IDLE") ? atof(getenv("VKM_CMD_IDLE")) : 10) * 1000;
+    return ms;
+}
+// (Begun or freed: from here on no one else looks at it.)
+static void idle_take(VkmCmd *__unsafe_unretained c) {
+    if (idle_ms() <= 0) return;
+    void *p = (__bridge void *)c;
+    os_unfair_lock_lock(&idle_lock);
+    for (int i = idle_n - 1; i >= 0; i--)
+        if (idle[i].c == p) {
+            idle[i] = idle[--idle_n];
+            break;
+        }
+    os_unfair_lock_unlock(&idle_lock);
+}
+static void idle_put(VkmCmd *__unsafe_unretained c) {
+    if (idle_ms() <= 0) return;
+    static double next;
+    double now = vkm_now_ms();
+    id<MTL4CommandAllocator> al = nil;
+    NSArray<id<MTLBuffer>> *ring = nil;
+    VkmDevice *d = nil;
+    void *p = (__bridge void *)c;
+    os_unfair_lock_lock(&idle_lock);
+    int at = 0;
+    while (at < idle_n && idle[at].c != p) at++;
+    if (at < 256) {
+        idle[at].c = p, idle[at].at = now;
+        if (at == idle_n) idle_n++;
+    }
+    if (now >= next)
+        for (int i = 0; i < idle_n; i++)
+            if (now - idle[i].at > idle_ms()) {
+                VkmCmd *__unsafe_unretained o = (__bridge VkmCmd *)idle[i].c;
+                idle[i] = idle[--idle_n];
+                next = now + 1000;
+                d = o.device, al = o.allocator, ring = [o.ring copy];
+                o.allocator = nil;
+                [o.ring removeAllObjects];
+                vkm_mem_allocs -= o->allocBytes, vkm_mem_idled++;
+                o->allocBytes = o->allocUsual = 0, o->allocBegun = 0;
+                break;
+            }
+    os_unfair_lock_unlock(&idle_lock);
+    if (!al) return;
+    for (id<MTLBuffer> b in ring) vkm_mem_rings -= (long)b.length, vkm_resident_remove(d, b);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [al reset]; (void)ring; }); // (let go there)
+}
+
 static void cmd_release(VkmDevice *d, VkmCmd *c) {
+    idle_take(c);
     vkm_mem_cmds--, vkm_mem_allocs -= c->allocBytes;
     for (id<MTLBuffer> b in c.ring) vkm_mem_rings -= (long)b.length;
     for (id<MTLBuffer> b in c.ring) vkm_resident_remove(d, b);
@@ -133,6 +193,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_BeginCommandBuffer(VkCommandBuffer cb, const 
     (void)bi;
     VkmCmd *__unsafe_unretained c = VKM_GET(VkmCmd, cb);
     VkmDevice *__unsafe_unretained d = c.device;
+    idle_take(c);
+    if (!c.allocator && !(c.allocator = [d.dev newCommandAllocator])) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     // (Its size at the most so far: an allocator keeps what its largest recording took.)
     long ab = (long)c.allocator.allocatedSize;
     vkm_mem_allocs += ab - c->allocBytes;
@@ -234,6 +296,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkm_ResetCommandBuffer(VkCommandBuffer cb, VkComm
     }
     c.cb = nil;
     c.segs = nil;
+    idle_put(c);
     return VK_SUCCESS;
 }
 

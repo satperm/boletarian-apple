@@ -1991,6 +1991,27 @@ impl Exec {
         Ok((at, unsafe { self.staging.ptr.add(at as usize) }))
     }
 
+    /// Before copies into `regions` of `img`.
+    fn bind_regions(&mut self, img: &NImage, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        // (A sparse texture: the parts copied into bound first, those a copy covers only in part
+        // zeroed first.)
+        if img.sparse.is_some() {
+            let parts: Vec<(u32, u32)> = regions.iter().flat_map(|r| {
+                let s = r.image_subresource;
+                (s.base_array_layer..s.base_array_layer + s.layer_count.max(1)).map(move |y| (s.mip_level, y))
+            }).collect();
+            let new = self.bind_parts(img, &parts)?;
+            let d = img.desc;
+            let covers = |r: &vk::BufferImageCopy, l: u32, y: u32| {
+                let s = r.image_subresource;
+                s.mip_level == l && (s.base_array_layer..s.base_array_layer + s.layer_count.max(1)).contains(&y) && r.image_offset.x == 0 && r.image_offset.y == 0 && r.image_extent.width >= (d.width >> l).max(1) && r.image_extent.height >= (d.height >> l).max(1)
+            };
+            let partial: Vec<(u32, u32)> = new.into_iter().filter(|&(l, y)| !regions.iter().any(|r| covers(r, l, y))).collect();
+            self.zero_bound(img, &partial)?;
+        }
+        Ok(())
+    }
+
     /// Copies `regions` of the staging ring (their buffer offsets `staging_block`'s) into `img`,
     /// after the work recorded before and before the work after (native textures' uploads).
     pub fn upload_regions(&mut self, img: &NImage, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
@@ -2024,22 +2045,7 @@ impl Exec {
         } else {
             regions
         };
-        // (A sparse texture: the parts copied into bound first, those a copy covers only in part
-        // zeroed first.)
-        if img.sparse.is_some() {
-            let parts: Vec<(u32, u32)> = regions.iter().flat_map(|r| {
-                let s = r.image_subresource;
-                (s.base_array_layer..s.base_array_layer + s.layer_count.max(1)).map(move |y| (s.mip_level, y))
-            }).collect();
-            let new = self.bind_parts(img, &parts)?;
-            let d = img.desc;
-            let covers = |r: &vk::BufferImageCopy, l: u32, y: u32| {
-                let s = r.image_subresource;
-                s.mip_level == l && (s.base_array_layer..s.base_array_layer + s.layer_count.max(1)).contains(&y) && r.image_offset.x == 0 && r.image_offset.y == 0 && r.image_extent.width >= (d.width >> l).max(1) && r.image_extent.height >= (d.height >> l).max(1)
-            };
-            let partial: Vec<(u32, u32)> = new.into_iter().filter(|&(l, y)| !regions.iter().any(|r| covers(r, l, y))).collect();
-            self.zero_bound(img, &partial)?;
-        }
+        self.bind_regions(img, regions)?;
         self.need_full();
         let cb = self.cb()?;
         unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, regions) };
@@ -2204,6 +2210,11 @@ impl Exec {
     /// system memory after the work recorded so far, `texel` bytes a texel: the content of a GPU's
     /// image kept while its own memory is given back, `page_in` putting it back.
     pub fn page_out(&mut self, img: &NImage, texel: u32) -> Result<Paged, String> {
+        self.page_out_to(img, texel, false, |_| true)
+    }
+
+    /// `own`: into a buffer of its own, which can be put to sleep (`page_sleep`). Of its levels those `wants`.
+    pub fn page_out_to(&mut self, img: &NImage, texel: u32, own: bool, wants: impl Fn(u32) -> bool) -> Result<Paged, String> {
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(img.aspect)?;
         let d = img.desc;
@@ -2213,13 +2224,17 @@ impl Exec {
         let layers = if d.ty3d { 1 } else { d.layers.max(1) };
         let mut regions = Vec::with_capacity(d.levels.max(1) as usize);
         let mut at = 0u64;
-        for level in 0..d.levels.max(1) {
+        for level in (0..d.levels.max(1)).filter(|&l| wants(l)) {
             regions.push(Self::level_region(img, level, 0, layers, at));
             at += Self::level_bytes(img, level, layers, texel).next_multiple_of(16);
         }
+        if regions.is_empty() {
+            return Err("no level wanted".into());
+        }
         // (A range of the pages' arena, its offset in the regions, or a buffer of its own; Err
         // while the arena's blocks asked for are being made.)
-        let paged = match self.images.pages.take(&self.gpu, at, self.flip_now)? {
+        let taken = if own { None } else { self.images.pages.take(&self.gpu, at, self.flip_now)? };
+        let paged = match taken {
             Some((id, off, buffer)) => {
                 for r in &mut regions {
                     r.buffer_offset += off;
@@ -2228,7 +2243,7 @@ impl Exec {
             }
             None => {
                 let b = self.gpu.buffer_system(at)?;
-                self.images.pages.own += 1;
+                self.images.pages.own += !own as u64;
                 Paged { buffer: b.buffer, memory: b.memory, bytes: at, regions, range: None }
             }
         };
@@ -2245,6 +2260,13 @@ impl Exec {
         self.stats.paged_out += 1;
         self.stats.paged_out_bytes += at;
         Ok(paged)
+    }
+
+    /// A page with a buffer of its own asleep: no work names it until it is woken, `page_in` after that.
+    pub fn page_sleep(&self, p: &Paged, asleep: bool) {
+        if p.range.is_none() {
+            self.gpu.memory_resident(p.memory, !asleep);
+        }
     }
 
     /// `page_out`'s copy put back into `img` (made again as it was) after the work recorded so
@@ -2273,6 +2295,25 @@ impl Exec {
         }
     }
 
+    /// A page's bytes, once the work recorded so far is done (it waits for the GPU: for the rare case).
+    pub fn page_bytes(&mut self, p: &Paged) -> Result<Vec<u8>, String> {
+        if p.bytes > self.st_size {
+            return Err(format!("a page of {} bytes", p.bytes));
+        }
+        let from = p.regions.iter().map(|r| r.buffer_offset).min().unwrap_or(0);
+        let at = self.staging_alloc(p.bytes)?;
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe { self.rc.cmd_copy_buffer(cb, p.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: from, dst_offset: at, size: p.bytes }]) };
+        self.need_full();
+        self.wait_idle()?;
+        let mut out = vec![0u8; p.bytes as usize];
+        // SAFETY: the ring's range reserved above, written by the copy waited for.
+        unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), out.as_mut_ptr(), out.len()) };
+        self.stats.readback_bytes += p.bytes;
+        Ok(out)
+    }
+
     /// Part of a page copied into `img` by `regions` (in `img`'s terms) after the work recorded so
     /// far, the page kept: the blocks the GPU stored through an uncompressed view given back, into
     /// a block-compressed image of the same memory made later.
@@ -2280,6 +2321,19 @@ impl Exec {
         // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
         self.gfx_for(img.aspect)?;
         self.make_resident(img)?;
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe { self.rc.cmd_copy_buffer_to_image(cb, p.buffer, img.image, vk::ImageLayout::GENERAL, regions) };
+        self.need_full();
+        self.stats.copies += 1;
+        Ok(())
+    }
+
+    /// `page_copy` of a texture's levels: memory for those alone. (For all of them, each texture put aside and taken back held the
+    /// mips the title had not streamed in too: 3.5 of 3.9 GiB, and 10.3 GiB wired, not 8.5, 2027-01-01.)
+    pub fn page_copy_parts(&mut self, img: &NImage, p: &Paged, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        self.gfx_for(img.aspect)?;
+        self.bind_regions(img, regions)?;
         self.need_full();
         let cb = self.cb()?;
         unsafe { self.rc.cmd_copy_buffer_to_image(cb, p.buffer, img.image, vk::ImageLayout::GENERAL, regions) };

@@ -990,7 +990,7 @@ void vkm_pipe_count(VkmPipeline *p) {
 // Who holds this layer's memory, a line every 30 s (`wsi.m`, at a present). "graphics" is the kernel's own count of
 // Metal's memory in the footprint, malloc the C heap's (Metal's objects; Rust's memory is mimalloc's, in neither).
 _Atomic long vkm_mem_cmds, vkm_mem_allocs, vkm_mem_rings;
-extern _Atomic long vkm_mem_renewed; // (cmd.m)
+extern _Atomic long vkm_mem_renewed, vkm_mem_idled; // (cmd.m)
 extern _Atomic long vkm_mem_ghosts, vkm_mem_ghost_b, vkm_dead_n; // (mem.m)
 void vkm_dead_images(char *o, size_t n);
 void vkm_mem_report(VkmDevice *d) {
@@ -1007,10 +1007,10 @@ void vkm_mem_report(VkmDevice *d) {
         const double M = 1048576;
         vkm_log("vkmtl: memory: footprint %.0f MiB (graphics %.0f, compressed %.0f), Metal's count %.0f; malloc %.0f in use of %.0f held; "
                 "graphics pipelines %ld, %.0f MiB; compute %ld, %.0f MiB (%ld shared a state); libraries held for good %ld; "
-                "command buffers %ld, allocators %.0f MiB (%ld made anew), upload rings %.0f MiB; heaps freed and still held by something %ld, %.0f MiB",
+                "command buffers %ld, allocators %.0f MiB (%ld made anew, %ld given up idle), upload rings %.0f MiB; heaps freed and still held by something %ld, %.0f MiB",
                 vi.phys_footprint / M, vi.ledger_tag_graphics_footprint / M, vi.compressed / M, d.dev.currentAllocatedSize / M, ms.size_in_use / M, ms.size_allocated / M,
                 (long)pipes_n[0], pipes_b[0] / M, (long)pipes_n[1], pipes_b[1] / M, (long)cps_shared, (long)libs_n,
-                (long)vkm_mem_cmds, vkm_mem_allocs / M, (long)vkm_mem_renewed, vkm_mem_rings / M, (long)vkm_mem_ghosts, vkm_mem_ghost_b / M);
+                (long)vkm_mem_cmds, vkm_mem_allocs / M, (long)vkm_mem_renewed, (long)vkm_mem_idled, vkm_mem_rings / M, (long)vkm_mem_ghosts, vkm_mem_ghost_b / M);
         extern _Atomic long vkm_rps_shared; vkm_log("vkmtl: memory: %ld graphics pipelines are a state made before (counted above all the same)", (long)vkm_rps_shared); //~
         char dead[800];
         vkm_dead_images(dead, sizeof dead);

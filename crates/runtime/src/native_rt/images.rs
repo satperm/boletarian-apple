@@ -260,6 +260,26 @@ struct Linger {
     began: u64,
 }
 
+/// Whether the two formats' texels or blocks are as many bytes each and lie alike: a copy through a buffer keeps them bit by bit.
+fn same_bits(a: vk::Format, b: vk::Format) -> bool {
+    let bc = |f: vk::Format| (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&f.as_raw());
+    same_class(a, b) || bc(a) && bc(b) && texel_size(a) != 0 && texel_size(a) == texel_size(b)
+}
+
+/// `Reg::cold`: a page, its bytes, its texture's guest bytes, the flip it was made at, whether it is out of the residency set.
+struct Cold {
+    page: ::native::exec::Paged,
+    size: u64,
+    at: u64,
+    asleep: bool,
+}
+
+/// `DS_NATIVE_TEX_COLD=0`: images that alone hold a texture's bytes stay, used or not.
+fn cold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::tex::once_on() && std::env::var("DS_NATIVE_TEX_COLD").ok().as_deref() != Some("0"))
+}
+
 /// An image another one took the place of (`Reg::unlean`, `Reg::new_image`), its views and when: destroyed once no
 /// index of the heap holds a view of it and the GPU is past every use (`Reg::sweep_old`).
 struct Old {
@@ -687,6 +707,15 @@ pub struct Reg {
     lost_gpu_remade: u64,
     /// Textures given back by `evict_unused` or a slab's draining, with the flip (`remade_after`).
     evicted_at: HashMap<ImageKey, u64>,
+    /// The content of images a new one of their memory follows, where the title's bytes were given up (`tex::once_on`): for it.
+    once_pages: Vec<(ImageKey, ::native::exec::Paged)>,
+    /// Such images nothing uses, their content put aside in memory the system may pack or swap out (`evict_cold`).
+    cold: HashMap<ImageKey, Cold>,
+    /// Put aside so far, their bytes, taken back, dropped since the title gave their memory up.
+    cold_n: [u64; 4],
+    /// Textures made with parts that no image had the bytes of until those come (diagnosis).
+    lost: HashMap<ImageKey, Vec<usize>>,
+    lost_said: HashSet<ImageKey>,
     /// Textures made again within 300 flips of their give-back, with the flip they came back:
     /// `evict_unused` leaves them for 1,800 flips (`came_back_hold`). On an 8 GB card under
     /// pressure 10,300 of 19,900 textures given back in 32 minutes came back that soon, each one
@@ -1055,7 +1084,7 @@ fn main_holds(key: &ImageKey) -> bool {
     if super::tex::on() {
         return false;
     }
-    crate::gpu::images::with(|im| im.keys_at(key.base).iter().any(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && k.layers >= key.layers && same_class(k.format, key.format)))
+    crate::gpu::images::with(|im| im.keys_at(key.base).iter().any(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && k.layers >= key.layers && same_bits(k.format, key.format)))
 }
 
 /// Programs whose every bound image is logged at each use (`DS_NATIVE_EXEC_PROG_BINDS=<hash>+<hash>`,
@@ -1890,6 +1919,13 @@ impl Reg {
         let others = self.at_base.get(&base).cloned().unwrap_or_default();
         if !others.is_empty() {
             for o in others.iter().filter(|o| o.width == grown.width && o.height == grown.height && o.ty3d == grown.ty3d && same_class(o.format, grown.format) && o.layers <= grown.layers && o.levels <= grown.levels) {
+                // (The one place of bytes given up, `tex::once_on`: kept for the new image, `tex_new`.)
+                if let (true, Some(img)) = (self.once(o), self.images.get(o)) {
+                    match ex.page_out(&img.n, unit_of(o.format)) {
+                        Ok(p) => self.once_pages.push((*o, p)),
+                        Err(e) => crate::warn!("native exec: {:#x} {}x{}x{} {:?}: its content not kept for the image that follows it: {e}", o.base, o.width, o.height, o.layers, o.format),
+                    }
+                }
                 if let Some(img) = self.images.remove(o) {
                     let views = self.old_views(ex, o);
                     self.retired.push(Old { img, views, at: self.now });
@@ -1941,6 +1977,9 @@ impl Reg {
         }
         if super::tex::on() {
             self.tex_new(ex, &grown);
+            for (_, p) in self.once_pages.drain(..) {
+                ex.drop_page(p);
+            }
             return Ok(grown);
         }
         if first_fills() && self.sync_one(ex, &grown).is_ok() {
@@ -2464,7 +2503,98 @@ impl Reg {
             let region = super::watch::watch(key.base, plan.size).ok_or("its memory not watchable")?;
             let img = &self.images.get(key).ok_or("no image")?.n;
             let t_fill = std::time::Instant::now();
-            let r = super::tex::first_fill(ex, img, key.base, &plan, region);
+            let mut r = super::tex::first_fill(ex, img, key.base, &plan, region);
+            // (Levels whose bytes were given up because an image of this memory holds them, or held them, `tex::once_on`: from
+            // what was kept of the image this one follows, from what was put aside, from the images there, each what it has.)
+            let levels = if r.is_ok() { super::tex::levels_given(key.base, &plan) } else { Vec::new() };
+            if !levels.is_empty() {
+                let (have, layers) = (key.levels.max(1), if key.ty3d { u32::MAX } else { key.layers.max(1) });
+                let of = |k: &ImageKey| k != key && k.base == key.base && k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && k.layers >= key.layers && same_class(k.format, key.format);
+                let mut want = levels.clone();
+                let mut from = None;
+                let mut copy = |ex: &mut Exec, want: &mut Vec<u32>, k: ImageKey, p: &::native::exec::Paged| -> Result<bool, String> {
+                    let mut v: Vec<vk::BufferImageCopy> = p.regions.iter().filter(|r| want.contains(&r.image_subresource.mip_level)).copied().collect();
+                    if v.is_empty() {
+                        return Ok(false);
+                    }
+                    for r in &mut v {
+                        r.image_subresource.layer_count = r.image_subresource.layer_count.min(layers);
+                    }
+                    ex.page_copy_parts(img, p, &v)?;
+                    want.retain(|l| !v.iter().any(|r| r.image_subresource.mip_level == *l));
+                    from.get_or_insert(k);
+                    Ok(true)
+                };
+                let mut got = Ok(());
+                for (k, p) in self.once_pages.iter().filter(|(k, _)| of(k)) {
+                    got = got.and(copy(ex, &mut want, *k, p).map(|_| ()));
+                }
+                let mut aside: Vec<ImageKey> = self.cold.keys().filter(|k| *k == key || of(k)).copied().collect();
+                aside.sort_unstable_by_key(|k| k != key);
+                for k in aside {
+                    let Some(c) = self.cold.get_mut(&k) else { continue };
+                    if !c.page.regions.iter().any(|r| want.contains(&r.image_subresource.mip_level)) {
+                        continue;
+                    }
+                    if c.asleep {
+                        ex.page_sleep(&c.page, false);
+                    }
+                    (c.asleep, c.at) = (false, self.now);
+                    got = got.and(copy(ex, &mut want, k, &c.page).map(|_| ()));
+                    self.cold_n[2] += 1;
+                    // (One with levels or layers this image has not stays: 2-3's 0xc64100000, named with one level of its 12, took
+                    // the page of all and left the others nowhere, 2027-01-01.)
+                    if got.is_ok() && c.page.regions.iter().all(|r| r.image_subresource.mip_level < have && r.image_subresource.layer_count <= layers) {
+                        if let Some(c) = self.cold.remove(&k) {
+                            ex.drop_page(c.page);
+                        }
+                    }
+                }
+                let there: Vec<ImageKey> = if want.is_empty() { Vec::new() } else { self.at_base.get(&key.base).into_iter().flatten().filter(|k| of(k) && self.ntex.contains_key(k) && self.lost.get(k).is_none_or(|l| l.is_empty())).copied().collect() };
+                for k in there {
+                    let Some(o) = self.images.get(&k) else { continue };
+                    let n = k.levels.max(1);
+                    if want.iter().any(|&l| l < n) {
+                        let w = want.clone();
+                        match ex.page_out_to(&o.n, unit_of(k.format), false, |l| w.contains(&l)) {
+                            Ok(p) => {
+                                got = got.and(copy(ex, &mut want, k, &p).map(|_| ()));
+                                ex.drop_page(p);
+                            }
+                            Err(e) => got = got.and(Err(e)),
+                        }
+                    }
+                }
+                // (None of its own size and format: the texture grew by a level, or the memory was read in another format before.
+                // Guest memory's bytes out of the images that had them, and this one's parts out of those.)
+                if !want.is_empty() && got.is_ok() && super::tex::raw_on() {
+                    let parts: Vec<usize> = (0..plan.parts()).filter(|&i| want.contains(&plan.level_layer(i).0)).collect();
+                    let t = std::time::Instant::now();
+                    match self.raw_from(ex, key, &plan, &parts) {
+                        Ok((r, whole, said)) => {
+                            let img = &self.images.get(key).ok_or("no image")?.n;
+                            got = super::tex::apply(ex, img, &plan, &r);
+                            if whole && got.is_ok() {
+                                want.clear();
+                                from = said.first().copied();
+                            }
+                            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                                crate::info!("native textures: {:#x} {:?} {}x{}x{} ({} levels): {} parts of the title's bytes out of {:?}, {:.1} ms{}", key.base, key.format, key.width, key.height, key.layers, key.levels, parts.len(), said.iter().map(|k| (k.base, k.format, k.width, k.height, k.levels)).collect::<Vec<_>>(), t.elapsed().as_secs_f64() * 1e3, if whole { "" } else { ", not all" });
+                            }
+                        }
+                        Err(e) => crate::warn!("native textures: {:#x} {:?} {}x{}: the title's bytes not got back: {e}", key.base, key.format, key.width, key.height),
+                    }
+                }
+                let here = if want.is_empty() { String::new() } else { format!("; without bytes {want:?}; images there {:?}, put aside {:?}", self.at_base.get(&key.base), self.cold.keys().filter(|k| k.base == key.base).collect::<Vec<_>>()) };
+                super::tex::note_given(key, plan.size, &levels, from.as_ref().filter(|_| want.is_empty()), &here);
+                if !want.is_empty() {
+                    self.lost.insert(*key, (0..plan.parts()).filter(|&i| want.contains(&plan.level_layer(i).0) && super::tex::given(key.base, &plan, i)).collect());
+                }
+                if let Err(e) = got {
+                    r = Err(e);
+                }
+            }
             crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t_fill, || format!("texture {:#x} {}x{}x{} {:?} filled at its first use at flip {}", key.base, key.width, key.height, key.layers, key.format, self.title_flip));
             match r {
                 Ok(zeroed) => Ok((raw, plan, region, zeroed)),
@@ -2638,8 +2768,52 @@ impl Reg {
         }
     }
 
+    /// `tex::raw_back` for `parts` of `key`'s texture: the bytes, whether all that was given up was found, and whose images had it.
+    fn raw_from(&mut self, ex: &mut Exec, key: &ImageKey, plan: &super::tex::Plan, parts: &[usize]) -> Result<(super::tex::Ready, bool, Vec<ImageKey>), String> {
+        let (gave, nobody) = super::tex::givers(key.base, plan, parts);
+        let (mut from, mut said, mut whole) = (Vec::new(), Vec::new(), nobody == 0);
+        for (k, p, blocks) in gave {
+            let at = |p: &::native::exec::Paged| -> Vec<(u32, u64)> {
+                let lo = p.regions.iter().map(|r| r.buffer_offset).min().unwrap_or(0);
+                p.regions.iter().map(|r| (r.image_subresource.mip_level, r.buffer_offset - lo)).collect()
+            };
+            // (Its image; or one that followed it, of its size and class; or what was put aside of it.)
+            let like = |o: &ImageKey| o.base == k.base && o.width == k.width && o.height == k.height && o.ty3d == k.ty3d && o.layers == k.layers && o.levels >= k.levels && same_class(o.format, k.format);
+            let there = self.at_base.get(&k.base).into_iter().flatten().filter(|o| *o != key && like(o) && self.ntex.contains_key(o) && self.lost.get(o).is_none_or(|l| l.is_empty()) && self.images.contains_key(o)).min_by_key(|o| **o != k).copied();
+            let got = if let Some(img) = there.and_then(|o| self.images.get(&o)) {
+                let page = ex.page_out_to(&img.n, unit_of(k.format), false, |_| true)?;
+                let b = ex.page_bytes(&page);
+                let a = at(&page);
+                ex.drop_page(page);
+                Some((b?, a))
+            } else if let Some((_, page)) = self.once_pages.iter().find(|(o, _)| like(o)) {
+                Some((ex.page_bytes(page)?, at(page)))
+            } else if let Some(o) = self.cold.keys().filter(|o| like(o)).min_by_key(|o| **o != k).copied() {
+                let c = self.cold.get_mut(&o).expect("just found");
+                if c.asleep {
+                    ex.page_sleep(&c.page, false);
+                }
+                (c.asleep, c.at) = (false, self.now);
+                Some((ex.page_bytes(&c.page)?, at(&c.page)))
+            } else {
+                None
+            };
+            match got {
+                Some((b, a)) => {
+                    said.push(k);
+                    from.push((k, p, blocks, b, a));
+                }
+                None => whole = false,
+            }
+        }
+        whole &= !from.is_empty();
+        Ok((super::tex::raw_back(key, plan, parts, &from), whole, said))
+    }
+
     /// Native textures: `k` no longer filled from guest memory (retired, or the GPU's now).
     fn tex_forget(&mut self, k: &ImageKey) {
+        self.lost.remove(k);
+        self.lost_said.remove(k);
         if let Some(n) = self.ntex.remove(k) {
             super::watch::unwatch(n.region);
             self.ntex_forgot.push((*k, n.generation));
@@ -2695,6 +2869,10 @@ impl Reg {
             if n.generation != r.generation {
                 continue;
             }
+            if let Some(l) = self.lost.get_mut(&r.key) {
+                let p = r.part_ids();
+                l.retain(|i| !p.contains(i));
+            }
             // (Filled again meanwhile: these bytes may be from before that. As its memory is now, then.)
             if self.refilled.contains_key(&r.key) {
                 self.tex_refill(ex, &r.key, r.part_ids());
@@ -2713,6 +2891,16 @@ impl Reg {
                 }
             }
         }
+        // (The image of today's texture there: drawn since its bytes changed last, and alone over its memory. Drawn lately alone
+        // was not enough: one of the texture before it, filled with the new one's bytes in its own format, was taken for the
+        // place they are kept in, and the new one's own image found nothing, 2027-01-01.)
+        super::tex::once_take(self.now, |k, g, since| {
+            self.ntex.get(k).is_some_and(|n| n.generation == g)
+                && self.images.contains_key(k)
+                && self.last_use(k) > since + 1
+                && self.last_use(k) + 120 >= self.now
+                && !self.at_base.get(&k.base).is_some_and(|v| v.iter().any(|o| o != k && self.images.contains_key(o)))
+        });
         static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let every = (*EVERY.get_or_init(|| std::env::var("DS_NATIVE_ALONE_RETEX_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))).max(1);
         self.ntex_turn = self.ntex_turn.wrapping_add(1);
@@ -3713,7 +3901,7 @@ impl Reg {
         let keys: Vec<ImageKey> = self
             .images
             .keys()
-            .filter(|k| !self.gpu_written(k) && !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
+            .filter(|k| !self.gpu_written(k) && !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k) && !self.once(k))
             .copied()
             .collect();
         let (mut n, mut bytes) = (0u64, 0u64);
@@ -3769,7 +3957,7 @@ impl Reg {
                 // 23 December one texture of 322 MiB, 4096x4096x5, was made seven times, 90-130 ms each.)
                 let big = max_bytes == u64::MAX && self.images.get(k).is_some_and(|i| i.n.held_bytes() >= BIG_IMAGE);
                 let keep = if big { keep * 10 } else { keep };
-                ((v.is_some() || d.is_some()) && at + keep < now).then_some((at, *k))
+                ((v.is_some() || d.is_some()) && at + keep < now && !self.once(k)).then_some((at, *k))
             })
             .collect();
         if victims.is_empty() {
@@ -3817,11 +4005,119 @@ impl Reg {
         self.stats.evicted_bytes += bytes;
         (n, bytes)
     }
+    /// Images that alone hold a texture's bytes (`once`) and that nothing used for `keep` flips: their content put aside, the
+    /// longest unused first, `max_bytes` a call, in buffers the system may pack or swap out (the title's own copy could be, an
+    /// image's memory never: 1.9 GiB of them after three levels, 2027-01-01). Taken back by `tex_new`, dropped once the title
+    /// gives that memory to something else.
+    pub fn evict_cold(&mut self, ex: &mut Exec, keep: u64, max_bytes: u64) {
+        if !cold_on() {
+            return;
+        }
+        let now = self.now;
+        // (Diagnosis: a texture drawn for two seconds and more with parts nobody had the bytes of.)
+        let bad: Vec<(ImageKey, usize)> = self
+            .lost
+            .iter()
+            .filter(|(k, l)| !l.is_empty() && !self.lost_said.contains(k) && self.last_use(k) + 30 >= now && self.images.get(k).is_some_and(|i| i.first + 120 < now))
+            .filter_map(|(k, l)| {
+                let n = self.ntex.get(k)?;
+                let z = l.iter().filter(|&&p| super::tex::given(k.base, &n.plan, p)).count();
+                (z > 0).then_some((*k, z))
+            })
+            .collect();
+        for (k, z) in bad {
+            self.lost_said.insert(k);
+            crate::warn!("native exec: {k:?} drawn for 120 flips and more without the bytes of {z} parts; images there {:?}", self.at_base.get(&k.base));
+        }
+        let gone: Vec<ImageKey> = self.cold.iter().filter(|(k, c)| !super::tex::once_gone(k, c.size)).map(|(k, _)| *k).collect();
+        for k in gone {
+            if let Some(c) = self.cold.remove(&k) {
+                self.cold_n[3] += 1;
+                ex.drop_page(c.page);
+            }
+        }
+        // (The copy's work long done: out of the residency set.)
+        for c in self.cold.values_mut().filter(|c| !c.asleep && c.at + 30 < now) {
+            ex.page_sleep(&c.page, true);
+            c.asleep = true;
+        }
+        let mut v: Vec<(u64, ImageKey)> = self
+            .ntex
+            .keys()
+            .filter(|k| self.images.get(k).is_some_and(|i| i.first + keep < now) && !self.unfilled.contains_key(k) && !self.gpu_written(k))
+            .map(|k| (self.last_use(k), *k))
+            .filter(|(at, k)| at + keep < now && self.once(k))
+            .collect();
+        v.sort_unstable_by_key(|x| x.0);
+        let mut bytes = 0;
+        for (_, k) in v {
+            if bytes >= max_bytes {
+                break;
+            }
+            match self.put_aside(ex, k, "its content put aside") {
+                Ok(n) => bytes += n,
+                Err(e) => {
+                    *self.why.entry(format!("put aside: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1;
+                    break;
+                }
+            }
+        }
+    }
+    /// The image of a streamed texture that alone holds some of its bytes (`once`) given back, those bytes put aside: how many
+    /// (0: not now).
+    fn put_aside(&mut self, ex: &mut Exec, k: ImageKey, why: &str) -> Result<u64, String> {
+        let now = self.now;
+        let (Some(img), Some(plan)) = (self.images.get(&k), self.ntex.get(&k).map(|n| n.plan.clone())) else { return Ok(0) };
+        // (The levels whose bytes are given up alone: the others are in the title's memory, or not streamed in, and an image
+        // has room for all of them: put aside whole, they came to more than the title's copies had, 2027-01-01. On their
+        // way still: the next time.)
+        if super::tex::once_going(&k) {
+            return Ok(0);
+        }
+        let levels = super::tex::levels_given(k.base, &plan);
+        if levels.is_empty() {
+            return Ok(0);
+        }
+        let page = ex.page_out_to(&img.n, unit_of(k.format), true, |l| levels.contains(&l))?;
+        let bytes = page.bytes;
+        self.cold_n[0] += 1;
+        self.cold_n[1] += bytes;
+        if let Some(old) = self.cold.insert(k, Cold { page, size: plan.size, at: now, asleep: false }) {
+            ex.drop_page(old.page);
+        }
+        self.retire_one(ex, k, why);
+        self.evicted_at.insert(k, now);
+        Ok(bytes)
+    }
+    pub fn cold_line(&self) -> String {
+        // (Images in use with parts that had no bytes when they were made and got none since: what would be seen wrong.)
+        let bad: Vec<String> = self
+            .lost
+            .iter()
+            .filter(|(k, l)| !l.is_empty() && self.last_use(k) + 30 >= self.now)
+            .filter_map(|(k, l)| {
+                let n = self.ntex.get(k)?;
+                let z = l.iter().filter(|&&p| super::tex::given(k.base, &n.plan, p)).count();
+                (z > 0).then(|| format!("{:#x} {}x{} {:?} {z} of {} parts", k.base, k.width, k.height, k.format, n.plan.parts()))
+            })
+            .collect();
+        if !bad.is_empty() {
+            crate::info!("native exec: {} textures in use without some of their bytes: {:?}", bad.len(), &bad[..bad.len().min(12)]);
+        }
+        format!("{} textures' content put aside ({} MiB, {} of them asleep); so far {} ({} MiB), {} taken back, {} dropped with the title's memory", self.cold.len(), self.cold.values().map(|c| c.page.bytes).sum::<u64>() >> 20, self.cold.values().filter(|c| c.asleep).count(), self.cold_n[0], self.cold_n[1] >> 20, self.cold_n[2], self.cold_n[3])
+    }
+
     /// The executor's flip of image `k`'s last use: a view of it made ready, or a draw to it or a
     /// depth feed into it (0: none).
     fn last_use(&self, k: &ImageKey) -> u64 {
         let v = self.view_users.get(k).and_then(|v| v.iter().map(|e| self.idx_use(k, e.0, e.1)).max()).unwrap_or(0);
         v.max(self.last_drawn.get(k).copied().unwrap_or(0))
+    }
+
+    /// Whether image `k` is the one place some of a streamed texture's bytes are (`tex::once_on`): kept until the title gives
+    /// their memory back.
+    fn once(&self, k: &ImageKey) -> bool {
+        super::tex::once_on() && self.ntex.get(k).is_some_and(|n| super::tex::once_held(k, &n.plan))
     }
 
     /// Whether the executor wrote image `k` (drew to it, stored to it or fed depth into it): its
@@ -3841,6 +4137,72 @@ impl Reg {
             }
         }
         v
+    }
+
+    /// `DS_NATIVE_IMAGE_CENSUS=1` (diagnosis): of the streamed textures filled from guest memory, what is held twice: the
+    /// MiB of whole guest blocks (64 KiB) every byte of which lies in mapped parts the image holds, those of memory with
+    /// more than one image, those unused for `keep` flips, and the streamed textures given back and not made again.
+    pub fn once_line(&self, keep: u64) -> String {
+        let mut by: HashMap<u64, (u32, HashSet<u64>, bool)> = HashMap::default();
+        for (k, n) in self.ntex.iter().filter(|(k, _)| super::tex::streamed_id(k.base)) {
+            let e = by.entry(k.base).or_insert_with(|| (0, HashSet::default(), false));
+            e.0 += 1;
+            e.2 |= self.last_use(k) + keep >= self.now;
+            e.1.extend(super::tex::whole_blocks(k.base, &n.plan).into_iter().filter(|b| ::native::gpu::guest_seq(b << 16) != 0));
+        }
+        let mib = |n: usize| n / 16;
+        let all: usize = by.values().map(|e| e.1.len()).sum();
+        let more: Vec<&(u32, HashSet<u64>, bool)> = by.values().filter(|e| e.0 > 1).collect();
+        let old: usize = by.values().filter(|e| !e.2).map(|e| e.1.len()).sum();
+        let gone = self.evicted_at.keys().filter(|k| super::tex::streamed_id(k.base)).count();
+        // (What keeps the streaming allocator's pieces of 1 MiB in memory: its blocks not given up, by why.)
+        let mut of: HashMap<u64, u8> = HashMap::default();
+        for (k, n) in &self.ntex {
+            for b in k.base >> 16..(k.base + n.plan.size).div_ceil(1 << 16) {
+                of.entry(b).and_modify(|e| *e = 1).or_insert(1);
+            }
+        }
+        for e in by.values() {
+            for b in &e.1 {
+                of.insert(*b, if e.2 { 2 } else { 3 });
+            }
+        }
+        let (mut c, mut m, mut hist) = ([0usize; 7], [0usize; 3], [0usize; 17]);
+        for p in 0..1u64 << 20 {
+            if !super::tex::streamed_id(p << 20) {
+                continue;
+            }
+            m[0] += 1;
+            let (mut live, mut place, mut in_heap) = (0, 0, 0);
+            for b in p << 4..(p + 1) << 4 {
+                let l = ::native::gpu::guest_look(b << 16);
+                in_heap = in_heap.max(l >> 16);
+                place += (l >> 8 & 1) as usize;
+                if l & 15 == 0 {
+                    c[if l >> 4 & 15 != 0 { 5 } else { 6 }] += 1;
+                    continue;
+                }
+                live += 1;
+                c[if l & 15 != 15 { 4 } else { of.get(&b).copied().unwrap_or(0) as usize }] += 1;
+            }
+            if place > 0 {
+                m[1] += 1;
+                hist[live] += 1;
+            }
+            m[2] += (live > 0) as usize;
+        }
+        crate::info!(
+            "native exec: the streaming allocator: {} MiB its, {} of them in {} heaps of 1 MiB with live blocks ({} with any); blocks (MiB): in no image {}, in an image but not whole {}, held by one in use {}, unused {}, in part committed {}, given up {}, empty {}; live blocks a heap {hist:?}; all heaps (MiB with memory, blocks in use, there; of nobody, there) {:?}",
+            m[0], m[2], m[2], m[1], mib(c[0]), mib(c[1]), mib(c[2]), mib(c[3]), mib(c[4]), mib(c[5]), mib(c[6]), &::native::gpu::guest_holes()[..5]
+        );
+        format!(
+            "{} streamed textures, {} MiB of their guest memory held twice in whole blocks ({} of them with more than one image, {} MiB; unused for {keep} flips {} MiB); {gone} given back and not made again",
+            by.len(),
+            mib(all),
+            more.len(),
+            mib(more.iter().map(|e| e.1.len()).sum()),
+            mib(old)
+        )
     }
 
     /// `DS_NATIVE_IMAGE_CENSUS=1` (diagnosis): the executor's images by kind, a line: written by
@@ -3961,6 +4323,10 @@ impl Reg {
     /// images and bytes given back.
     pub fn evict_slabs(&mut self, ex: &mut Exec, keep: u64, max_bytes: u64, max_images: usize) -> (u64, u64) {
         let now = self.now;
+        // (Images that alone hold a texture's bytes too: put aside, and made again from there. Left where they were, they kept
+        // 773 of 2,624 MiB of slabs as holes at 4-1, 2027-01-01. `DS_NATIVE_TEX_MOVE=0`: left.)
+        static MOVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fixed = !(cold_on() && *MOVE.get_or_init(|| std::env::var("DS_NATIVE_TEX_MOVE").ok().as_deref() != Some("0")));
         let stencils: HashSet<ImageKey> = self.stencil_of.values().copied().collect();
         let target = match ex.images.draining() {
             Some(s) => s,
@@ -3978,7 +4344,7 @@ impl Reg {
                     for (s, _, size) in img.n.slab_ranges() {
                         let e = per.entry(s).or_insert((0, false));
                         e.0 += size;
-                        if !e.1 && (self.unfilled.contains_key(k) || stencils.contains(k) || (self.gpu_written(k) && (self.last_use(k) + keep >= now || (self.keeps_content(k) && !self.pageable(k))))) {
+                        if !e.1 && ((fixed && self.once(k)) || self.unfilled.contains_key(k) || stencils.contains(k) || (self.gpu_written(k) && (self.last_use(k) + keep >= now || (self.keeps_content(k) && !self.pageable(k))))) {
                             e.1 = true;
                         }
                     }
@@ -3996,7 +4362,7 @@ impl Reg {
             if !img.n.slab_ranges().iter().any(|x| x.0 == target) {
                 continue;
             }
-            if self.unfilled.contains_key(k) || stencils.contains(k) {
+            if self.unfilled.contains_key(k) || stencils.contains(k) || (fixed && self.once(k)) {
                 stuck += 1;
                 continue;
             }
@@ -4030,6 +4396,20 @@ impl Reg {
         for (_, k) in imgs {
             if n as usize >= max_images || bytes >= max_bytes {
                 break;
+            }
+            if self.once(&k) {
+                match self.put_aside(ex, k, "a slab drained, its content put aside") {
+                    Ok(0) => {}
+                    Ok(b) => {
+                        n += 1;
+                        bytes += b;
+                    }
+                    Err(e) => {
+                        *self.why.entry(format!("put aside: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1;
+                        break;
+                    }
+                }
+                continue;
             }
             let gw = self.gpu_written(&k);
             let kept = gw && self.keeps_content(&k);

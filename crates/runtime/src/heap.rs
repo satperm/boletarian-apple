@@ -85,7 +85,9 @@ fn env_is_system() -> bool {
 /// set before its first page: its free pages given back to Windows after 100 ms instead of
 /// 1,000 (15, the purge delay; 24, the arenas' multiplier of it, stays 1) and a page's memory
 /// committed as it is used (40): ~330 MiB less commit at the walk's end in four walks of the
-/// main walk, our threads' CPU a flip the same (NATIVE-FINDINGS 2026-12-07). Then
+/// main walk, our threads' CPU a flip the same (NATIVE-FINDINGS 2026-12-07). On macOS free memory
+/// goes back from 16 KiB on, a page there (44, in KiB), not from 64 KiB on: 1,077 -> 859 MB at 1-1
+/// (2027-01-01; `DS_HEAP_OPTS=44=0` the old way). Then
 /// `DS_HEAP_OPTS=<option>=<value>,...` (tests; `15=1000,40=0` mimalloc's own defaults), read
 /// without allocating. Its option functions are compiled in without the crate's `extended`
 /// feature.
@@ -93,6 +95,9 @@ fn set_options() {
     unsafe {
         mi_option_set(15, 100);
         mi_option_set(40, 1);
+        if cfg!(target_os = "macos") {
+            mi_option_set(44, 16);
+        }
     }
     use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
     let name: [u16; 13] = [68, 83, 95, 72, 69, 65, 80, 95, 79, 80, 84, 83, 0];

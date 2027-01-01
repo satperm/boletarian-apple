@@ -65,7 +65,8 @@ pub fn mips(rgba: &[u8]) -> Vec<Vec<u8>> {
 /// tiled mip chain.
 pub fn file(template: &[u8], chain: &[Vec<u8>]) -> Vec<u8> {
     let l = layout();
-    let mut out = template[..HEADER].to_vec();
+    let mut out = Vec::with_capacity(HEADER + DATA + FOOTER);
+    out.extend_from_slice(&template[..HEADER]);
     out.resize(HEADER + DATA, 0);
     out.extend_from_slice(&template[HEADER + DATA..HEADER + DATA + FOOTER]);
     let data = &mut out[HEADER..HEADER + DATA];

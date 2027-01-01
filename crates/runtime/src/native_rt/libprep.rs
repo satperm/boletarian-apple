@@ -371,7 +371,8 @@ fn base_key(g: &::native::gpu::Gpu, exact: bool) -> ::native::store::Key {
 /// 11: those an M5 Pro met in play on 30 and 31 December: 916 compute, 157 graphics.
 /// 12: those of its next hours of play (2026-12-31): 799 compute, 399 graphics.
 /// 13: those of the evening of 31 December, 3-3 among them: 382 compute, 117 graphics.
-const PAIRS: u32 = 13;
+/// 14: those of its night, the Storm King's place and the way to the Penetrator: 562 compute, 96 graphics.
+const PAIRS: u32 = 14;
 
 /// `PAIRS`, and with it the build's form of the libraries' names (`names_form`). An update whose layer writes the programs'
 /// texts by other sources knows none of the names, and every program met for the first time then had its text made once more

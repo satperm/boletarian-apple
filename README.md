@@ -35,8 +35,8 @@ Boletarian Apple is an unofficial macOS port of the PS5 version of Demon's Souls
 - **The graphics half.** The renderer's Vulkan calls go straight to Metal 4 through a layer written for this game. There
   is no MoltenVK, and the game's shaders are compiled ahead from its files.
 
-**Status: 0.1.13, an early release.** Every level loads and runs without errors in automated tours, and the game is being
-played from the start on two Macs (M3 Max with 36 GB, M5 Pro with 24 GB). A full playthrough has not been done yet.
+**Status: 0.1.14, an early release.** Every level loads and runs without errors in automated tours, and the game is being
+played from the start on two Macs (M3 Max with 36 GB, M5 Pro with 24 GB). The story has been played through to its end on the M5 Pro.
 
 <table>
 <tr><td width="50%"><img src="docs/images/ritual-path.jpg" alt="The Ritual Path"><br><sub>The Ritual Path</sub></td><td width="50%"><img src="docs/images/dragon-god.jpg" alt="The Dragon God"><br><sub>The Dragon God</sub></td></tr>
@@ -71,7 +71,7 @@ played from the start on two Macs (M3 Max with 36 GB, M5 Pro with 24 GB). A full
 
 | | |
 |---|---|
-| Mac | Apple Silicon with **24 GB of memory or more**. The game uses 20-25 GB: with 24 GB close other big programs first. Tested on an M3 Max (36 GB) and an M5 Pro (24 GB) |
+| Mac | Apple Silicon with **24 GB of memory or more**. The game uses 15-20 GB: with 24 GB close other big programs first. Tested on an M3 Max (36 GB) and an M5 Pro (24 GB) |
 | macOS | **27 or later.** The port is made for Metal 4 on macOS 27 alone: macOS 26 and older are not supported and the app does not open there |
 | Disk | The game folder (about 83 GB) and about 6 GB for prepared shaders and native code |
 | Game | Your own copy of Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version **01.007.000**, as a folder with `eboot.bin`, `sce_sys` and the data folders. `eboot.bin` and the two libraries `libc.prx` and `libSceNpCppWebApi.prx` in `sce_module` have to be decrypted already (in place, or in the folder's `decrypted` folder) |

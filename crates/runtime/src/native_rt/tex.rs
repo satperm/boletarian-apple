@@ -118,7 +118,7 @@ fn streamed_on() -> bool {
     *ON.get_or_init(|| told_on() && !matches!(std::env::var("DS_NATIVE_TEX_STREAMED").ok().as_deref(), Some("0") | Some("audit")))
 }
 
-fn streamed_id(base: u64) -> bool {
+pub fn streamed_id(base: u64) -> bool {
     let id = STREAMED_ID.load(Ordering::Relaxed);
     id != 0 && crate::engine::owner(base) as u64 + 1 == id
 }
@@ -165,6 +165,9 @@ pub fn pre_take(base: u64, size: u64) {
     // (macOS has no write watch: the textures over the chunk are told here, or a check finds it only at its turn.)
     if told_on() {
         super::watch::host_write_end(base, size);
+    }
+    if once_on() && ::native::gpu::guest_given(base, size) && ONCE[5].fetch_add(1, Ordering::Relaxed) < 40 {
+        crate::warn!("native textures: the title copied {size:#x} bytes to {base:#x}, memory given up and not committed anew");
     }
     if !pre_take_on() {
         return;
@@ -463,6 +466,53 @@ impl Plan {
         }
     }
 
+    /// Calls `f` with each element of part `i`: its offset from the base and its place in the packed part.
+    fn each(&self, i: usize, mut f: impl FnMut(u64, usize)) {
+        let Lay::D2(l) = &self.lay else { return };
+        let (mip, layer) = self.at(i);
+        let (w, h) = (l.mips[mip].width, l.mips[mip].height);
+        for y in 0..h {
+            for x in 0..w {
+                f(l.offset(mip, layer, x, y), (y as usize * w as usize + x as usize) * self.elem as usize);
+            }
+        }
+    }
+
+    /// Of guest memory's `blocks` (64 KiB) of this texture at `base`, those an image of it gives back to the byte: what its
+    /// texels do not cover (the mip tail's gaps, a level's padding) is zero there. Another texture of the same memory has
+    /// bytes of its own in those gaps.
+    fn whole_in_image(&self, base: u64, blocks: &mut Vec<(u64, u32)>) {
+        const B: u64 = 64 << 10;
+        if matches!(self.lay, Lay::D3(_)) {
+            return blocks.clear();
+        }
+        let mut loose: std::collections::BTreeMap<u64, (u64, Vec<bool>)> = Default::default();
+        for i in 0..self.parts() {
+            let (o, l) = self.range(i);
+            if self.packed(i) == l {
+                continue;
+            }
+            let (_, v) = loose.entry(o).or_insert_with(|| (l, vec![false; (l / self.elem) as usize]));
+            self.each(i, |at, _| {
+                if let Some(x) = v.get_mut(((at - o) / self.elem) as usize) {
+                    *x = true;
+                }
+            });
+        }
+        let n = blocks.len();
+        blocks.retain(|&(g, _)| {
+            loose.iter().all(|(&o, (l, v))| {
+                let (a, e) = ((base + o).max(g), (base + o + l).min(g + B));
+                a >= e || (a..e).step_by(self.elem as usize).all(|p| {
+                    let k = ((p - base - o) / self.elem) as usize;
+                    // SAFETY: a block `once_step` found mapped, read under the guest-reader lock its caller holds.
+                    v[k] || (0..self.elem).all(|b| unsafe { std::ptr::read_volatile((p + b) as *const u8) } == 0)
+                })
+            })
+        });
+        RAW[3].fetch_add((n - blocks.len()) as u64, Ordering::Relaxed);
+    }
+
     /// Part `i` detiled from `src` (guest memory from the texture's base) into `dst` (`packed`).
     fn detile(&self, src: &[u8], i: usize, dst: &mut [u8]) {
         match &self.lay {
@@ -526,6 +576,27 @@ pub fn whole_mapped(base: u64, plan: &Plan) -> bool {
 /// mapping changed since it was read, else the operating system's.
 fn mapped_now(t: &Table, base: u64, plan: &Plan, parts: &[usize]) -> Vec<bool> {
     mapped_now_from(t, base, plan, parts, 0)
+}
+
+/// The guest blocks (64 KiB, by their number) all of whose bytes lie in parts of the texture at `base` mapped now.
+pub fn whole_blocks(base: u64, plan: &Plan) -> Vec<u64> {
+    const B: u64 = 64 << 10;
+    let mut r: Vec<(u64, u64)> = (0..plan.parts()).map(|i| plan.range(i)).filter(|&(o, l)| crate::gpu::cp::valid(base + o, l) && crate::mem::host_readable(base + o, l)).collect();
+    r.sort_unstable();
+    let mut v = Vec::new();
+    let mut k = 0;
+    while k < r.len() {
+        let (o, mut e) = (r[k].0, r[k].0 + r[k].1);
+        while k + 1 < r.len() && r[k + 1].0 <= e {
+            k += 1;
+            e = e.max(r[k].0 + r[k].1);
+        }
+        k += 1;
+        v.extend((base + o).div_ceil(B)..(base + e) / B);
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// `mapped_now` for `parts`, those of the table's from its part `from` on.
@@ -756,6 +827,20 @@ fn calm_report() {
                 let t: Vec<String> = v.iter().take(12).map(|(a, (b, n, w))| format!("{a:#x} {w}: {}+{} MiB, {n} parts changed", b[0] >> 20, b[1] >> 20)).collect();
                 crate::info!("native textures: read whole most since the last line (its turn + told), of {}: {}", v.len(), t.join("; "));
             }
+            if once_on() {
+                let g = ::native::gpu::guest_gave();
+                let o = |k: usize| ONCE[k].load(Ordering::Relaxed);
+                crate::info!("native textures: held once: {} MiB of the title's copies given up now, {} MiB so far ({} times a texture's); the GPU's mirror asked for {} such blocks; new images of them {}, without their bytes {}; images kept for them {} times; the title's copies into such memory {}", g[0] >> 4, g[1] >> 4, o(0), g[2], o(2), o(3), o(4), o(5));
+                crate::info!("native textures: {}", raw_line());
+            }
+            if once_on() {
+                let t = |k: usize| TAKEN[k].load(Ordering::Relaxed);
+                crate::info!("native textures: pages the title handed out again: {} times, {} MiB of them given up before, {:.1} ms", t(0), t(1) >> 4, t(2) as f64 / 1e6);
+            }
+            let g = ::native::gpu::guest_gave();
+            if g[4] != 0 {
+                crate::info!("native textures: the title's shared heaps: {} without memory now, {} times let go, {} times back; pages the title freed and keeps mapped: {} MiB without memory now, {} MiB so far", g[3], g[4], g[5], g[6] >> 4, g[7] >> 4);
+            }
             let (hw, hw_ns) = ::native::exec::host_writes::waited();
             let of = |k: usize| STATS[k].load(Ordering::Relaxed);
             crate::info!("native textures: first fills since the start: {} pieces, {} MiB, {:.0} ms of threads' time; submissions waited for them {} times, {:.0} ms", of(FILLER_JOBS), of(FILL_BYTES) >> 20, of(FILLER_US) as f64 / 1e3, hw, hw_ns as f64 / 1e6);
@@ -918,6 +1003,11 @@ struct FillJob {
     _write: ::native::exec::host_writes::HostWrite,
 }
 
+/// Pieces handed to the fill thread, and those it is done with (counted by the batch: as many done as were sent once means
+/// those sent by then are).
+static FILLS_SENT: AtomicU64 = AtomicU64::new(0);
+static FILLS_DONE: AtomicU64 = AtomicU64::new(0);
+
 static FILL_TX: OnceLock<std::sync::mpsc::Sender<FillJob>> = OnceLock::new();
 
 /// The guest-reader lock held by the fill thread for this many detiled bytes at most (a larger
@@ -936,8 +1026,10 @@ fn filler(rx: std::sync::mpsc::Receiver<FillJob>) {
             let Ok(j) = rx.try_recv() else { break };
             jobs.push(j);
         }
+        let n = jobs.len() as u64;
         if jobs.len() == 1 {
             fill_piece(jobs.pop().expect("one"));
+            FILLS_DONE.fetch_add(n, Ordering::Release);
             continue;
         }
         // (Each piece whole on one thread of the pool, which may ask the others for its larger
@@ -949,6 +1041,7 @@ fn filler(rx: std::sync::mpsc::Receiver<FillJob>) {
                 fill_piece(j);
             }
         });
+        FILLS_DONE.fetch_add(n, Ordering::Release);
     }
 }
 
@@ -1046,7 +1139,19 @@ pub fn fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, region: u3
     // thread and copied over the bus, runs -222723 to -223527. One mapped since is copied in at
     // its next check, as one the fill found unmapped.)
     let keep = again.is_some();
-    let all: Vec<usize> = again.unwrap_or_else(|| (0..n).collect());
+    let mut all: Vec<usize> = again.unwrap_or_else(|| (0..n).collect());
+    // (Parts whose bytes were given up for an image that held them, `once_on`: nothing to read. A new image of such memory
+    // should not be: the old one is kept for as long.)
+    if once_on() {
+        ONCE_GOING.lock().retain(|g| g.0.base != base);
+    }
+    if (once_on() || freed_mode() != 0) && ::native::gpu::guest_blank(base, plan.size) {
+        let lost: Vec<usize> = all.extract_if(.., |p| blank(base, plan, *p)).collect();
+        if !lost.is_empty() && !keep {
+            ex.zero_parts(img, &lost.iter().map(|&p| plan.level_layer(p)).collect::<Vec<_>>())?;
+            zeroed.extend(lost.iter().map(|&p| p as u32));
+        }
+    }
     let staged: Vec<usize> = if seen.is_some() || !gpu_zeros() {
         all
     } else {
@@ -1127,6 +1232,7 @@ pub fn fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, region: u3
             let regions: Vec<vk::BufferImageCopy> = offs.iter().map(|&(p, off)| plan.region(p, at + off as u64)).collect();
             ex.upload_regions(img, &regions)?;
             let job = FillJob { base, plan: plan.clone(), parts, table, dst: ptr as usize, len, at: std::time::Instant::now(), _write: write };
+            FILLS_SENT.fetch_add(1, Ordering::Release);
             tx.send(job).map_err(|_| "the fill thread is gone".to_string())?;
             bytes += len as u64;
             i = j;
@@ -1255,6 +1361,9 @@ struct Seen {
     base: u64,
     plan: Arc<Plan>,
     region: u32,
+    /// Its guest blocks an image of it makes needless (`once_step`), and whether something told of a change at this check.
+    quiet: Option<Quiet>,
+    told: bool,
     /// The checking thread's batch that last checked it (`BATCHES`): the audit tells the
     /// textures in use (checked in the last few batches) from the idle ones.
     last: u64,
@@ -1269,6 +1378,375 @@ static BATCHES: AtomicU64 = AtomicU64::new(0);
 fn audit_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_TEX_AUDIT").ok().as_deref() == Some("1"))
+}
+
+/// (`DS_NATIVE_TEX_ONCE=0`: not.) A streamed texture's bytes once in memory, not twice. Its image holds them, and nothing else reads
+/// the title's copy, 1.55-1.9 GiB at a time (2027-01-01): once a texture is filled and nothing told of a change for
+/// `ONCE_AFTER`, its whole blocks of guest memory are lent to other blocks (`vkm_alias_drop`), and its image is kept for as long
+/// as the title keeps that memory. A mip the title streams in later is committed anew, told and read as before.
+/// `trap` (diagnosis): the addresses closed too, so that whoever reads them ends the game and shows itself.
+fn once_mode() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_NATIVE_TEX_ONCE").ok().as_deref() {
+        _ if !streamed_on() || !cfg!(target_os = "macos") => 0,
+        Some("0") => 0,
+        Some("trap") => 2,
+        _ => 1,
+    })
+}
+pub fn once_on() -> bool {
+    once_mode() != 0
+}
+const ONCE_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+/// (`DS_NATIVE_TEX_ONCE_MS`: another time, a test's.)
+fn once_after() -> std::time::Duration {
+    static D: OnceLock<std::time::Duration> = OnceLock::new();
+    *D.get_or_init(|| std::env::var("DS_NATIVE_TEX_ONCE_MS").ok().and_then(|v| v.parse().ok()).map_or(ONCE_AFTER, std::time::Duration::from_millis))
+}
+
+/// For `once_line`.
+pub fn raw_line() -> String {
+    let v: Vec<u64> = RAW.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    format!("{} textures over memory given up filled with its bytes out of the images that had them ({} blocks, {} nobody had), {} blocks ({} MiB) kept because of bytes outside their textures' texels", v[0], v[1], v[2], v[3], v[3] >> 4)
+}
+
+/// Textures and blocks given up so far, new images of them, those of these that no image had the bytes for, the images
+/// that could not go because they alone hold them, the title's copies into given-up memory, blocks left that are another allocator's.
+static ONCE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// `DS_NATIVE_TEX_RAW=0`: a texture over bytes given up takes only what another image of its own size and format has (diagnosis;
+/// then up to one in a hundred loads left one without bytes, 2027-01-01).
+pub fn raw_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TEX_RAW").ok().as_deref() != Some("0"))
+}
+/// Textures that got guest memory's bytes back through the image that had them (`raw_back`), blocks of it, blocks nobody had,
+/// blocks not given up because an image would not give them back to the byte.
+static RAW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The texture whose image had each block's bytes when it was given up, by block.
+static GIVER: parking_lot::Mutex<Option<std::collections::HashMap<u64, (ImageKey, Arc<Plan>)>>> = parking_lot::Mutex::new(None);
+
+/// The textures that gave up what `parts` of the texture at `base` need, each with its blocks; and how many blocks nobody had.
+pub fn givers(base: u64, plan: &Plan, parts: &[usize]) -> (Vec<(ImageKey, Arc<Plan>, Vec<u64>)>, usize) {
+    let g = GIVER.lock();
+    let none = std::collections::HashMap::new();
+    let m = g.as_ref().unwrap_or(&none);
+    let mut blocks: Vec<u64> = parts.iter().map(|&i| plan.range(i)).flat_map(|(o, l)| (base + o) >> 16..(base + o + l).div_ceil(1 << 16)).collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    let (mut v, mut nobody): (Vec<(ImageKey, Arc<Plan>, Vec<u64>)>, usize) = (Vec::new(), 0);
+    for b in blocks.into_iter().filter(|b| ::native::gpu::guest_given(b << 16, 1 << 16)) {
+        let Some((k, p)) = m.get(&b) else {
+            RAW[2].fetch_add(1, Ordering::Relaxed);
+            nobody += 1;
+            continue;
+        };
+        match v.iter_mut().find(|x| x.0 == *k) {
+            Some(x) => x.2.push(b),
+            None => v.push((*k, p.clone(), vec![b])),
+        }
+    }
+    (v, nobody)
+}
+
+/// `parts` of the texture at `base` as guest memory would give them: its own bytes where it has them, and where they were given
+/// up the bytes of the images they were given up to (`from`: each texture, its plan, its blocks, its image's content and where
+/// each level lies in it). Whatever the formats: an image holds the title's blocks as they were.
+pub fn raw_back(key: &ImageKey, plan: &Plan, parts: &[usize], from: &[(ImageKey, Arc<Plan>, Vec<u64>, Vec<u8>, Vec<(u32, u64)>)]) -> Ready {
+    const P: u64 = 16 << 10;
+    let base = key.base;
+    let mut raw = vec![0u8; plan.size as usize];
+    {
+        let _readers = crate::mem::GUEST_READERS.read();
+        for &i in parts {
+            let (o, l) = plan.range(i);
+            if crate::gpu::cp::valid(base + o, l) && crate::mem::host_readable(base + o, l) {
+                // SAFETY: mapped now, under the guest-reader lock (as `guest_parts`).
+                unsafe { std::ptr::copy_nonoverlapping((base + o) as *const u8, raw.as_mut_ptr().add(o as usize), l as usize) };
+            }
+        }
+    }
+    for (k, p, blocks, bytes, levels) in from {
+        let lo = blocks.first().map_or(0, |b| b << 16);
+        let hi = blocks.last().map_or(0, |b| (b + 1) << 16);
+        // (Host pages: only those whose bytes were given up, the title may have written the others since.)
+        let want: Vec<bool> = (lo / P..hi / P).map(|q| blocks.binary_search(&(q * P >> 16)).is_ok() && ::native::gpu::guest_given(q * P, P)).collect();
+        let e = p.elem as usize;
+        for i in 0..p.parts() {
+            let (o, l) = p.range(i);
+            if k.base + o >= hi || k.base + o + l <= lo {
+                continue;
+            }
+            let (level, layer) = p.level_layer(i);
+            let Some(&(_, at)) = levels.iter().find(|x| x.0 == level) else { continue };
+            let at = at as usize + layer as usize * p.packed(i) as usize;
+            p.each(i, |off, n| {
+                let g = k.base + off;
+                if g < lo || g >= hi || g < base || !want[((g - lo) / P) as usize] {
+                    return;
+                }
+                let d = (g - base) as usize;
+                if let (Some(d), Some(s)) = (raw.get_mut(d..d + e), bytes.get(at + n..at + n + e)) {
+                    d.copy_from_slice(s);
+                }
+            });
+        }
+        RAW[1].fetch_add(blocks.len() as u64, Ordering::Relaxed);
+    }
+    RAW[0].fetch_add(1, Ordering::Relaxed);
+    let (parts, len) = lay_out(plan, parts.iter().copied());
+    let mut bytes = vec![0u8; len];
+    for &(i, off) in &parts {
+        plan.detile(&raw, i, &mut bytes[off..off + plan.packed(i) as usize]);
+    }
+    Ready { key: *key, generation: 0, parts, bytes }
+}
+
+/// Whether bytes of part `i` of the texture at `base` were given up.
+fn blank(base: u64, plan: &Plan, i: usize) -> bool {
+    let (o, l) = plan.range(i);
+    ::native::gpu::guest_blank(base + o, l)
+}
+pub fn given(base: u64, plan: &Plan, i: usize) -> bool {
+    let (o, l) = plan.range(i);
+    ::native::gpu::guest_given(base + o, l)
+}
+
+/// The levels of a new image with parts whose bytes were given up: another image of that memory has them.
+pub fn levels_given(base: u64, plan: &Plan) -> Vec<u32> {
+    if !once_on() || !::native::gpu::guest_given(base, plan.size) {
+        return Vec::new();
+    }
+    let mut v: Vec<u32> = (0..plan.parts()).filter(|&i| given(base, plan, i)).map(|i| plan.level_layer(i).0).collect();
+    v.dedup();
+    v
+}
+/// Such an image, whether its levels were copied from that other one.
+pub fn note_given(k: &ImageKey, size: u64, levels: &[u32], from: Option<&ImageKey>, there: &str) {
+    if ONCE[2].fetch_add(1, Ordering::Relaxed) < 60 || from.is_none() {
+        let what = from.map_or("LEFT ZEROED, no image of theirs is there".to_string(), |f| format!("copied from its image {:?} {}x{}x{} ({} levels)", f.format, f.width, f.height, f.layers, f.levels));
+        crate::info!("native textures: {:#x} {:?} {}x{}x{} ({} levels) made anew over bytes given up, its levels {levels:?} {what}; {} {there}", k.base, k.format, k.width, k.height, k.layers, k.levels, gave_by(k.base, size));
+    }
+    if from.is_none() {
+        ONCE[3].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the image of `plan`'s memory at `base` alone holds some of its bytes, or soon will (`once_take`).
+pub fn once_held(key: &ImageKey, plan: &Plan) -> bool {
+    // (Those on their way first: given up meanwhile, they are found there.)
+    once_on() && (ONCE_GOING.lock().iter().any(|g| g.0 == *key) || ::native::gpu::guest_given(key.base, plan.size)) && {
+        ONCE[4].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
+/// Whether bytes of [base, base + size) are only where `key`'s image was put (`images::Reg::cold`), or soon will be.
+pub fn once_gone(key: &ImageKey, size: u64) -> bool {
+    ONCE_GOING.lock().iter().any(|g| g.0 == *key) || ::native::gpu::guest_given(key.base, size)
+}
+
+/// Whether `key`'s blocks are agreed to be given up and not given up yet.
+pub fn once_going(key: &ImageKey) -> bool {
+    ONCE_GOING.lock().iter().any(|g| g.0 == *key)
+}
+
+/// Who gave up each block last (diagnosis, `once_line`'s switch): its texture, when.
+static GAVE_BY: parking_lot::Mutex<Option<std::collections::HashMap<u64, (ImageKey, std::time::Instant)>>> = parking_lot::Mutex::new(None);
+pub fn gave_by(base: u64, size: u64) -> String {
+    let g = GAVE_BY.lock();
+    let Some(m) = g.as_ref() else { return String::new() };
+    let mut v: Vec<(u64, u32, u32, u32, u64)> = (base >> 16..(base + size).div_ceil(1 << 16)).filter(|b| ::native::gpu::guest_given(b << 16, 1 << 16)).filter_map(|b| m.get(&b)).map(|(k, t)| (k.base, k.width, k.height, k.levels, t.elapsed().as_secs())).collect();
+    v.dedup();
+    v.truncate(6);
+    format!("given up by (base, size, levels, s ago) {v:x?}")
+}
+
+/// The title's page allocator handed out [at, at + n), mapped before (the lifted library's `ds_taken`): a library that tells of it
+/// is what giving up needs, `once_step`.
+pub fn taken(at: u64, n: u64) {
+    TAKEN[0].fetch_add(1, Ordering::Relaxed);
+    if once_on() || freed_mode() != 0 {
+        let t0 = std::time::Instant::now();
+        TAKEN[1].fetch_add(::native::gpu::guest_taken(at, n) as u64, Ordering::Relaxed);
+        TAKEN[2].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+/// (`DS_NATIVE_FREED=0`: not.) The memory of pages the title has freed goes back to macOS until it hands them out again, and what was
+/// kept of a texture's bytes there is dropped. `trap` (diagnosis): their addresses closed meanwhile.
+fn freed_mode() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_NATIVE_FREED").ok().as_deref() {
+        _ if !cfg!(target_os = "macos") => 0,
+        Some("0") => 0,
+        Some("trap") => 2,
+        _ => 1,
+    })
+}
+/// The title's page allocator is about to put [at, at + n) on its list of free pages, mapped as they are (the lifted library's
+/// `ds_freed`).
+pub fn freed(at: u64, n: u64) {
+    if freed_mode() != 0 && TAKEN[0].load(Ordering::Relaxed) != 0 {
+        ::native::gpu::guest_freed(at, n, super::exec::flips_done());
+    }
+}
+/// Such times, the blocks given up that got memory again then, and the time it took (ns).
+static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A texture nothing told of a change of since `at`: the fill pieces sent by then, its blocks (guest address, `guest_seq`) that
+/// lie whole in parts its image holds, and whether they were handed on. `flip`: the executor's then (`ONCE_NOW`).
+struct Quiet {
+    at: std::time::Instant,
+    flip: u64,
+    fills: u64,
+    blocks: Vec<(u64, u32)>,
+    asked: bool,
+}
+
+/// `VKM_ALIAS_WATCH=1` (diagnosis): once a second, whether anyone wrote into memory given up without our hearing of it.
+fn silent_look() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static LAST: parking_lot::Mutex<Option<(std::time::Instant, u32)>> = parking_lot::Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var("VKM_ALIAS_WATCH").ok().as_deref() == Some("1")) {
+        return;
+    }
+    let mut l = LAST.lock();
+    if l.is_some_and(|l| l.0.elapsed() < std::time::Duration::from_secs(1)) {
+        return;
+    }
+    let n = ::native::gpu::guest_silent();
+    if l.is_none_or(|l| l.1 != n) {
+        crate::info!("native textures: {n} blocks given up hold bytes nobody told of");
+    }
+    *l = Some((std::time::Instant::now(), n));
+}
+
+/// Textures whose blocks may be given up, for the executor to agree to (`once_take`).
+static ONCE_READY: parking_lot::Mutex<Vec<(ImageKey, u64, u64, Arc<Plan>, Vec<(u64, u32)>)>> = parking_lot::Mutex::new(Vec::new());
+/// Those it did not agree to: asked about again once they have been quiet for as long again.
+static ONCE_AGAIN: parking_lot::Mutex<Vec<ImageKey>> = parking_lot::Mutex::new(Vec::new());
+/// The executor's flip as the images count it (`Reg::now`).
+static ONCE_NOW: AtomicU64 = AtomicU64::new(0);
+/// Those agreed to, on their way.
+static ONCE_GOING: parking_lot::Mutex<Vec<(ImageKey, Arc<Plan>, Vec<(u64, u32)>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Ranges (offset, length) that touch or meet as one.
+fn joined(mut r: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    r.sort_unstable();
+    let mut v: Vec<(u64, u64)> = Vec::with_capacity(r.len());
+    for (o, l) in r {
+        match v.last_mut() {
+            Some(p) if o <= p.0 + p.1 => p.1 = p.1.max(o + l - p.0),
+            _ => v.push((o, l)),
+        }
+    }
+    v
+}
+
+/// (`DS_NATIVE_TEX_ONCE_STATIC=0`: not; `trap`: their addresses closed, diagnosis.) The title's big textures loaded once at the start too,
+/// not only the streamed ones: 4096x4096x5 RGBA8 in every level (320 MiB), a level's 8192x8192 BC6H light map (85 MiB). In a tour
+/// of all levels with their addresses closed nobody read or wrote them (2027-01-01).
+fn static_mode() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_NATIVE_TEX_ONCE_STATIC").ok().as_deref() {
+        Some("0") => 0,
+        Some("trap") => 2,
+        _ => 1,
+    })
+}
+fn static_big(j: &Job) -> bool {
+    // (Colours only: 1024x1024x80 R32F is the local lights' shadow maps, which the GPU draws into; and what an image gives back.)
+    let colours = matches!(j.key.format, vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB) || j.plan.block;
+    // (Not 2048x4096x2 RGBA8, 64 MiB, of the character's creation: it may be written again as the player changes the face, and
+    // a write into memory given up that is not the streaming's would be lost.)
+    static_mode() != 0 && j.plan.size >= 80 << 20 && colours && !j.key.ty3d && !streamed_id(j.base)
+}
+
+/// After a texture's check (`changed`: parts of it go to the image).
+fn once_step(j: &Job, s: &mut Seen, changed: bool) {
+    if changed || s.told || TAKEN[0].load(Ordering::Relaxed) == 0 || !(streamed_id(j.base) || static_big(j)) || crate::gpu::images::is_depth(j.key.format) {
+        s.quiet = None;
+        return;
+    }
+    let plan = &*j.plan;
+    match &mut s.quiet {
+        None => {
+            const B: u64 = 64 << 10;
+            let held: Vec<(u64, u64)> = (0..plan.parts())
+                .filter(|&i| s.hashes[i] != ZEROED && s.hashes[i] != UNMAPPED)
+                .map(|i| plan.range(i))
+                .filter(|&(o, l)| crate::gpu::cp::valid(j.base + o, l) && crate::mem::host_readable(j.base + o, l))
+                .collect();
+            let held = joined(held);
+            let mut blocks: Vec<(u64, u32)> = held.iter().flat_map(|&(o, l)| (j.base + o).div_ceil(B)..(j.base + o + l) / B).map(|b| (b * B, ::native::gpu::guest_seq(b * B))).filter(|b| b.1 != 0).collect();
+            // (Each block the streaming allocator's: a texture's layout may reach past what the title gave it, into memory of
+            // others, committed since the start.)
+            let n = blocks.len();
+            let own = crate::engine::owner(j.base);
+            blocks.retain(|b| crate::engine::owner(b.0) == own);
+            if blocks.len() < n && ONCE[6].fetch_add((n - blocks.len()) as u64, Ordering::Relaxed) < 400 {
+                crate::info!("native textures: {:#x} {}x{}x{} {:?} ({} levels): {} of {n} blocks are another allocator's ({:#x} {})", j.base, j.key.width, j.key.height, j.key.layers, j.key.format, j.key.levels, n - blocks.len(), held.first().map_or(0, |h| j.base + h.0), held.first().map_or(0, |h| crate::engine::owner(j.base + h.0)));
+            }
+            blocks.sort_unstable();
+            blocks.dedup();
+            s.quiet = Some(Quiet { at: std::time::Instant::now(), flip: ONCE_NOW.load(Ordering::Relaxed), fills: FILLS_SENT.load(Ordering::Acquire), asked: blocks.is_empty(), blocks });
+        }
+        Some(q) if !q.asked && q.at.elapsed() >= once_after() && FILLS_DONE.load(Ordering::Acquire) >= q.fills => {
+            q.asked = true;
+            let mut blocks = std::mem::take(&mut q.blocks);
+            if raw_on() {
+                let _readers = crate::mem::GUEST_READERS.read();
+                if crate::gpu::cp::valid(j.base, plan.size) {
+                    plan.whole_in_image(j.base, &mut blocks);
+                }
+            }
+            if !blocks.is_empty() {
+                ONCE_READY.lock().push((j.key, j.generation, q.flip, j.plan.clone(), blocks));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// On the executor's thread, at a flip, after the changed parts are copied in: of the textures ready to lose their guest copy,
+/// those `holds` (key, generation, the flip since which nothing of it changed) says have their image still go on to `once_drop`.
+pub fn once_take(now: u64, holds: impl Fn(&ImageKey, u64, u64) -> bool) {
+    if !once_on() {
+        return;
+    }
+    ONCE_NOW.store(now, Ordering::Relaxed);
+    let v = std::mem::take(&mut *ONCE_READY.lock());
+    for (k, g, since, p, b) in v {
+        if holds(&k, g, since) {
+            ONCE_GOING.lock().push((k, p, b));
+        } else {
+            ONCE_AGAIN.lock().push(k);
+        }
+    }
+}
+
+/// The blocks agreed to, given up: on the checking thread, between two batches, so that no check reads them meanwhile. (A fill
+/// of the same memory takes its texture off the list first, or finds the blocks gone.)
+fn once_drop() {
+    loop {
+        let mut g = ONCE_GOING.lock();
+        let Some((k, p, b)) = g.first() else { return };
+        // (Before the blocks go: who asks for one given up finds who had it.)
+        GIVER.lock().get_or_insert_default().extend(b.iter().map(|x| (x.0 >> 16, (*k, p.clone()))));
+        let n = ::native::gpu::guest_drop(b, once_mode() == 2 || static_mode() == 2 && !streamed_id(k.base));
+        if !streamed_id(k.base) {
+            crate::info!("native textures: {:#x} {}x{}x{} {:?}, allocator {}: {n} of {} blocks given up", k.base, k.width, k.height, k.layers, k.format, crate::engine::owner(k.base), b.len());
+        }
+        if super::exec::image_census_on() {
+            let now = std::time::Instant::now();
+            GAVE_BY.lock().get_or_insert_default().extend(b.iter().map(|x| (x.0 >> 16, (*k, now))));
+        }
+        g.swap_remove(0);
+        drop(g);
+        ONCE[0].fetch_add(1, Ordering::Relaxed);
+        ONCE[1].fetch_add(n as u64, Ordering::Relaxed);
+    }
 }
 
 /// An audit asked (`native texaudit`): 1 to log, 2 to log and copy the stale parts in.
@@ -1405,20 +1883,36 @@ fn worker(rx: std::sync::mpsc::Receiver<Batch>) {
                         *h = ZEROED;
                     }
                 }
-                Seen { generation: j.generation, samples: vec![0; hashes.len()], calm: 0, next_whole: 1, hashes, checks: 0, base: j.base, plan: j.plan.clone(), region: j.region, last: 0 }
+                Seen { generation: j.generation, samples: vec![0; hashes.len()], calm: 0, next_whole: 1, hashes, checks: 0, base: j.base, plan: j.plan.clone(), region: j.region, quiet: None, told: false, last: 0 }
             };
             let s = seen.entry(j.key).or_insert_with(fresh);
             if s.generation != j.generation || s.hashes.len() != n {
                 *s = fresh();
             }
             s.last = BATCHES.load(Ordering::Relaxed);
-            if let Some(r) = check(&j, s, &mut pages) {
+            let r = check(&j, s, &mut pages);
+            if once_on() {
+                once_step(&j, s, r.is_some());
+            }
+            if let Some(r) = r {
                 HELD.fetch_add(r.bytes.len() as u64, Ordering::Relaxed);
                 READY.lock().push(r);
             }
             if audit_on() && s.checks == 1 {
                 hash_ahead(s);
             }
+        }
+        if once_on() {
+            once_drop();
+            for k in ONCE_AGAIN.lock().drain(..) {
+                if let Some(s) = seen.get_mut(&k) {
+                    s.quiet = None;
+                }
+            }
+        }
+        if freed_mode() != 0 {
+            ::native::gpu::guest_rest(freed_mode() == 2, super::exec::flips_done());
+            silent_look();
         }
         let a = AUDIT.swap(0, Ordering::Relaxed);
         if a != 0 {
@@ -1452,6 +1946,7 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
     pages.clear();
     let known = super::watch::take(base, size, pages, Some(j.region), 4).is_some();
     ranges.extend(pages.iter().map(|&p| (p, 4096u64)));
+    s.told = whole || !ranges.is_empty();
     // (Where the write watch cannot tell: every part hashed at every eighth check.)
     if !known {
         add(UNKNOWN, 1);
@@ -1472,6 +1967,11 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
         let (a, e) = (base + o, base + o + l);
         ranges.iter().any(|&(b, m)| b < e && a < b.saturating_add(m))
     };
+    // (A part whose bytes were given up, `once_on`: not read before the title has committed all of it anew. Told of or not:
+    // another image over the same memory tells of it at each of its checks, for want of a write watch.)
+    // (Nor one of memory the title has freed, `freed`.)
+    let some = (once_on() || freed_mode() != 0) && ::native::gpu::guest_blank(base, size);
+    let lost = |i: usize| some && blank(base, plan, i);
     let real = |h: u64| h != NONE && h != UNMAPPED && h != ZEROED;
     let mut looked = Vec::new();
     if turn && !every {
@@ -1481,14 +1981,14 @@ fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
         let _at = ReaderAt::new(3);
         let mapped = mapped_now(&table, base, plan, &all);
         looked = vec![false; n];
-        for i in 0..n {
+        for i in (0..n).filter(|&i| !lost(i)) {
             let (o, l) = plan.range(i);
             looked[i] = !(real(s.hashes[i]) && mapped[i]) || sample(base + o, l as usize) != s.samples[i];
             LOOK_HITS.fetch_add((looked[i] && real(s.hashes[i])) as u64, Ordering::Relaxed);
         }
         LOOKS.fetch_add(1, Ordering::Relaxed);
     }
-    let reads: Vec<usize> = (0..n).filter(|&i| every || s.hashes[i] == ZEROED || looked.get(i).copied().unwrap_or(false) || written(i)).collect();
+    let reads: Vec<usize> = (0..n).filter(|&i| every || s.hashes[i] == ZEROED || looked.get(i).copied().unwrap_or(false) || written(i)).filter(|&i| !lost(i)).collect();
     if reads.is_empty() {
         return None;
     }
@@ -1642,6 +2142,28 @@ pub fn apply(ex: &mut Exec, img: &NImage, plan: &Plan, r: &Ready) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an image has of a texture's guest bytes puts them back as they were, but for the gaps between the tail's levels.
+    #[test]
+    fn a_textures_bytes_come_back_from_its_parts() {
+        for (el, w, h, levels, layers, block) in [(4u32, 2048u32, 2048u32, 12u32, 1u32, true), (3, 1024, 512, 11, 2, true), (2, 300, 200, 1, 1, false)] {
+            let l = tiling::layout(27, el, w, h, levels, block).expect("a layout");
+            let size = l.size(layers);
+            let plan = Plan { lay: Lay::D2(l), elem: 1 << el, block, layers, levels, first: 0, size };
+            let src: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1).collect();
+            let mut back = vec![0u8; size as usize];
+            let e = plan.elem as usize;
+            for i in 0..plan.parts() {
+                let mut part = vec![0u8; plan.packed(i) as usize];
+                plan.detile(&src, i, &mut part);
+                plan.each(i, |at, n| back[at as usize..at as usize + e].copy_from_slice(&part[n..n + e]));
+            }
+            assert!(back.iter().zip(&src).all(|(b, s)| b == s || *b == 0));
+            let lost = back.iter().filter(|b| **b == 0).count() as u64;
+            let packed: u64 = (0..plan.parts()).map(|i| plan.packed(i)).sum();
+            assert_eq!(lost, size - packed, "{w}x{h}");
+        }
+    }
 
     #[test]
     fn whole_reads_grow_rare_only_after_two_long_waits() {
