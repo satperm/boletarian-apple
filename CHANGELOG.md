@@ -2,6 +2,12 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.13
+
+- The launcher takes both executables of version 01.007.000. Until now it refused one of them, with the message that the copy may be of
+  another version, changed or damaged, though it is the right one ([issue 1](https://github.com/satperm/boletarian-apple/issues/1)).
+- When an executable is refused, the message shows its SHA-256, and the text can be selected and copied.
+
 ## 0.1.12
 
 - The leeches of 5-1 no longer vanish for single frames. The port leaves out leeches that cannot be seen, and in some frames judged them by a

@@ -34,9 +34,13 @@ pub const APP_DIR: &str = "PPSA01341-app0";
 pub const APP_DIRS: [&str; 2] = ["PPSA01341-app0", "PPSA01342-app0"];
 /// The decrypted executable this port was made and tested with (SHA-256).
 pub const TESTED_EBOOT: &str = "4a6ca8a2904d02a9ff11aebcb10379c89974cd9bff1a37e09c21a7e782447674";
-/// The SHA-256 of that program's code alone (its executable segment): the same in every copy of the version, whatever the
-/// container and the headers a decryption tool left around it.
-pub const CODE_SHA256: &str = "52a0719c08f54e64cf31a8eb12c8159635a3d51fb79b56e27fda88a09e3ef904";
+/// The SHA-256 of the version's code alone (its executable segment), whatever the container and the headers a decryption
+/// tool left around it. Two are met: that of `TESTED_EBOOT`, and that of the copy the macOS port is made with, whose code
+/// has the same size and place. Every place the port changes is the same in both (`titlefix.rs`'s own check; issue 1).
+pub const CODE_SHA256: [&str; 2] = [
+    "83ec90137aa5c57f8f2e659e5e335121c17f30ba047db838fc7f324c0d371016",
+    "52a0719c08f54e64cf31a8eb12c8159635a3d51fb79b56e27fda88a09e3ef904",
+];
 /// The title's own libraries the port loads (decrypted, in `sce_module`).
 pub const MODULES: [&str; 2] = ["libc.prx", "libSceNpCppWebApi.prx"];
 /// Data folders every complete copy holds.
@@ -234,7 +238,7 @@ pub fn check(dir: &Path) -> Result<Game, Problem> {
     Ok(Game { id, app, code, source, code_dir: code_dir.to_string(), version })
 }
 
-/// The SHA-256 of the executable's code segment (`CODE_SHA256` is the supported version's).
+/// The SHA-256 of the executable's code segment (`CODE_SHA256` has the supported version's).
 pub fn code_sha256(g: &Game) -> Result<String, String> {
     let rel = if g.code_dir.is_empty() { "eboot.bin".to_string() } else { format!("{}/eboot.bin", g.code_dir) };
     let elf = executable_bytes(&g.source, &rel)?;
@@ -306,6 +310,13 @@ mod tests {
         assert_eq!(code_segment(&e), Some(&b"code!!"[..]));
         assert_eq!(code_segment(&e[..182]), None);
         assert_eq!(code_segment(b"MZ"), None);
+    }
+
+    #[test]
+    fn the_known_code_hashes() {
+        // (Compared as text: 64 digits, small letters, as `crate::sha::hex` writes them.)
+        assert!(CODE_SHA256.iter().all(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))));
+        assert_ne!(CODE_SHA256[0], CODE_SHA256[1]);
     }
 
     fn fake(root: &Path, version: &str, decrypted_dir: bool) -> PathBuf {

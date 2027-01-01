@@ -403,9 +403,9 @@ pub fn check_game(dir: &str) -> i32 {
         println!("region = {r}");
     }
     match dsconfig::game::code_sha256(&g) {
-        Ok(h) if h == dsconfig::game::CODE_SHA256 => {}
-        Ok(_) => {
-            println!("problem = The game's eboot.bin is not the one of version {}: this port is made for that one alone. The copy may be of another version, changed or damaged.", dsconfig::game::VERSION);
+        Ok(h) if dsconfig::game::CODE_SHA256.contains(&h.as_str()) => {}
+        Ok(h) => {
+            println!("problem = The game's eboot.bin is not the one of version {}: this port is made for that one alone. The copy may be of another version, changed or damaged. (Its code's SHA-256: {h})", dsconfig::game::VERSION);
             return 1;
         }
         Err(e) => {

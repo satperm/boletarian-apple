@@ -269,7 +269,7 @@ struct LauncherView: View {
                             .lineLimit(1).truncationMode(.middle).help(path)
                         if let problem = model.gameProblem {
                             Label(problem, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(model.settings.gameDir == nil ? .orange : .red)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         } else if let c = model.check {
                             Label(c.line, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
                         }
