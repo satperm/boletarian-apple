@@ -1458,10 +1458,12 @@ pub fn raw_back(key: &ImageKey, plan: &Plan, parts: &[usize], from: &[(ImageKey,
     let base = key.base;
     let mut raw = vec![0u8; plan.size as usize];
     {
+        // (The system is asked, not our table: a reader that takes `MEM` waits for ever for the one who holds it and waits
+        // for the readers, as an unmap does. The load of 4-3 stood still so, 2027-01-02.)
         let _readers = crate::mem::GUEST_READERS.read();
         for &i in parts {
             let (o, l) = plan.range(i);
-            if crate::gpu::cp::valid(base + o, l) && crate::mem::host_readable(base + o, l) {
+            if crate::gpu::cp::valid(base + o, l) && crate::mem::os_readable(base + o, l) {
                 // SAFETY: mapped now, under the guest-reader lock (as `guest_parts`).
                 unsafe { std::ptr::copy_nonoverlapping((base + o) as *const u8, raw.as_mut_ptr().add(o as usize), l as usize) };
             }

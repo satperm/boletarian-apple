@@ -2,6 +2,11 @@
 
 Regaliant's own changes up to 0.2.3, which this port starts from, are in [docs/regaliant/CHANGELOG.md](docs/regaliant/CHANGELOG.md).
 
+## 0.1.15
+
+- The game no longer stops for good at the load of a level. In 0.1.14 two parts of the port could, rarely, wait for each other there:
+  the picture stood still and the game had to be closed. Saves were not harmed. Earlier versions do not have this fault.
+
 ## 0.1.14
 
 - 3 to 6 GB less memory. Standing at the start of a level with the settings a 24 GB Mac gets, measured on an M3 Max: 1-1 takes 15.2 GB
